@@ -1,25 +1,26 @@
-# 🎈 Blank app template
+# Westie Stats
 
-A simple Streamlit app template for you to modify!
+West Coast Swing judging results: judge profiles, event results, judge pairs and dancer stats,
+read from the `event-results-prod.wcs_results` BigQuery dataset. The data is collected and
+uploaded by the WCS_Data_Scraping pipeline.
 
-[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://blank-app-template.streamlit.app/)
+## Credentials
 
-### How to run it on your own machine
+The app needs a Google service account that can read the dataset (BigQuery Data Viewer and
+BigQuery Job User).
 
-Prerequisite: install `uv` if you don't already have it.
+- **Streamlit Community Cloud:** paste the key into the app's Settings → Secrets as a
+  `[gcp_service_account]` table. See `.streamlit/secrets.toml.example`.
+- **Locally:** copy that example to `.streamlit/secrets.toml` and fill it in (it is ignored by
+  git), or keep the WCS_Data_Scraping folder, with its key file, next to this one.
+
+Never commit a key file or `secrets.toml`.
+
+## Run it on your own machine
 
 ```
-$ curl -LsSf https://astral.sh/uv/install.sh | sh
+pip install -r requirements.txt
+streamlit run streamlit_app.py
 ```
 
-1. Sync the dependencies
-
-   ```
-   $ uv sync
-   ```
-
-2. Run the app
-
-   ```
-   $ uv run streamlit run streamlit_app.py
-   ```
+or, with uv: `uv sync` then `uv run streamlit run streamlit_app.py`.
