@@ -8,6 +8,8 @@ Hosted:  Streamlit Community Cloud. Paste the service account key into the app's
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from google.cloud import bigquery
@@ -369,6 +371,12 @@ def placement_round(code, scoring, round_id, dancers):
     cols[4].metric("IQR", f"{stats.q3 - stats.q1:.2f}", help=f"Q3 ({stats.q3:.2f}) minus Q1 ({stats.q1:.2f}).")
     cols[5].metric("Tier", "–" if pd.isna(stats.tier) else int(stats.tier))
 
+    marks = query("SELECT distance FROM `{ds}.judge_marks` WHERE full_code = @code", code=code)
+    if len(marks):
+        st.markdown("**Distribution of Judge Distances**")
+        st.altair_chart(distance_chart(marks.distance, stats, scoring), width="stretch")
+        explain(DISTRIBUTION_EXPLAINED.format(unit=unit))
+
     judges = query("""
         SELECT j.name AS judge, r.mean, r.median, r.q1, r.q3, r.q3 - r.q1 AS iqr, r.min, r.max
         FROM `{ds}.judge_rp` r JOIN `{ds}.judges` j USING (judge_id)
@@ -405,6 +413,92 @@ def placement_round(code, scoring, round_id, dancers):
         st.markdown("**Judge Pairs**")
         st.caption("How far apart each pair of judges' placements were. Lower means they agreed more.")
         show_table(pairs)
+
+
+BAR_COLOR, CURVE_COLOR, MARKER_COLOR = "#84b9f3", "#338ced", "#9c9c9c"
+
+
+def distance_chart(distances, stats, scoring):
+    """Histogram and smoothed curve of every judge's distance from the result, with the stats marked."""
+    d = distances.dropna().astype(float)
+    n, top_value = len(d), max(float(d.max()), float(stats["max"]), 1.0)
+    if scoring == "RP":   # whole places: one bar per distance
+        counts = d.round().value_counts().sort_index()
+        bars = pd.DataFrame({"start": counts.index - 0.4, "end": counts.index + 0.4, "count": counts.values,
+                             "label": counts.index.map(lambda v: f"{v:g}")})
+        bin_width, bandwidth_floor = 1.0, 0.45
+    else:                 # averaged scores: equal-width bins
+        edges = np.histogram_bin_edges(d, bins=min(20, max(5, int(np.sqrt(n)))))
+        counts, edges = np.histogram(d, bins=edges)
+        bars = pd.DataFrame({"start": edges[:-1], "end": edges[1:], "count": counts,
+                             "label": [f"{a:.2f}–{b:.2f}" for a, b in zip(edges[:-1], edges[1:])]})
+        bin_width, bandwidth_floor = float(edges[1] - edges[0]), 0.05 * top_value
+    bars["percent"] = 100 * bars["count"] / n
+    bars["zero"] = 0.0
+
+    if scoring == "RP":
+        # Whole places: a smooth line through the top of every bar (0 where no judge landed)
+        steps = np.arange(0, int(round(top_value)) + 1)
+        shares = (d.round().value_counts() / n * 100).reindex(steps, fill_value=0)
+        curve = pd.DataFrame({"distance": steps, "percent": shares.values})
+    else:
+        # Averaged scores: a smoothed curve (Gaussian kernel) in the same units as the bars. Distances
+        # can't be negative, so the kernel is reflected at 0 to keep the curve from leaking below it.
+        bandwidth = max(1.06 * d.std(ddof=1) * n ** -0.2 if n > 1 else 0, bandwidth_floor)
+        xs = np.linspace(0, top_value * 1.05, 200)
+        kernel = lambda centers: np.exp(-0.5 * ((xs[:, None] - centers[None, :]) / bandwidth) ** 2).sum(axis=1)
+        density = (kernel(d.values) + kernel(-d.values)) / (n * bandwidth * np.sqrt(2 * np.pi)) * bin_width * 100
+        curve = pd.DataFrame({"distance": xs, "percent": density})
+    y_top = max(bars.percent.max(), curve.percent.max()) * 1.35
+
+    # Stat markers. Stats with the same value share one label, and labels step down so they don't overlap.
+    markers = [("Min", stats["min"]), ("Q1", stats.q1), ("Median", stats["median"]), ("Mean", stats["mean"]),
+               ("Q3", stats.q3), ("Max", stats["max"])]
+    groups = {}
+    for name, value in markers:
+        groups.setdefault(round(float(value), 2), []).append(name)
+    rules = pd.DataFrame([{"value": v, "stat": " · ".join(names), "text": f"{' · '.join(names)} {v:g}"}
+                          for v, names in sorted(groups.items())])
+    rules["y"] = [y_top * (0.97 - 0.09 * (i % 3)) for i in range(len(rules))]
+    rules["dash"] = rules.stat.str.contains("Mean")
+    sd = pd.DataFrame([{"value": v, "text": t} for v, t in
+                       [(stats["mean"] - stats.sd, "−1 SD"), (stats["mean"] + stats.sd, "+1 SD")] if v >= 0])
+
+    x = alt.X("distance:Q", title=f"Distance from Result ({'places' if scoring == 'RP' else 'points'})",
+              scale=alt.Scale(domain=[-0.5 if scoring == "RP" else 0, top_value * 1.05], nice=False),
+              axis=alt.Axis(values=list(range(int(top_value) + 1)), format="d") if scoring == "RP" else alt.Axis())
+    y_scale = alt.Scale(domain=[0, y_top], nice=False)
+    y_axis = alt.Axis(title="Share of Judges' Marks (%)")
+    iqr = alt.Chart(pd.DataFrame({"start": [stats.q1], "end": [stats.q3]})).mark_rect(
+        color=MARKER_COLOR, opacity=0.15).encode(x="start:Q", x2="end:Q")
+    hist = alt.Chart(bars).mark_bar(color=BAR_COLOR, cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+        x=alt.X("start:Q"), x2="end:Q",
+        y=alt.Y("percent:Q", scale=y_scale, axis=y_axis), y2="zero:Q",
+        tooltip=[alt.Tooltip("label:N", title="Distance"), alt.Tooltip("count:Q", title="Marks"),
+                 alt.Tooltip("percent:Q", title="Share (%)", format=".1f")])
+    line = alt.Chart(curve).mark_line(color=CURVE_COLOR, strokeWidth=2, interpolate="monotone").encode(
+        x=x, y=alt.Y("percent:Q", scale=y_scale, axis=y_axis))
+    rule = alt.Chart(rules).mark_rule(color=MARKER_COLOR, strokeWidth=1.5).encode(
+        x="value:Q", strokeDash=alt.condition("datum.dash", alt.value([1, 0]), alt.value([4, 3])),
+        tooltip=[alt.Tooltip("stat:N", title="Stat"), alt.Tooltip("value:Q", title="Value", format=".2f")])
+    label = alt.Chart(rules).mark_text(align="left", dx=4, fontSize=12, fontWeight="bold").encode(
+        x="value:Q", y=alt.Y("y:Q", scale=y_scale, axis=y_axis), text="text:N")
+    layers = [iqr, hist, line, rule, label]
+    if len(sd):
+        layers.append(alt.Chart(sd).mark_rule(color=MARKER_COLOR, strokeDash=[2, 4], strokeWidth=1).encode(x="value:Q"))
+        layers.append(alt.Chart(sd.assign(y=y_top * 0.68)).mark_text(align="left", dx=4, fontSize=11).encode(
+            x="value:Q", y=alt.Y("y:Q", scale=y_scale, axis=y_axis), text="text:N"))
+    return alt.layer(*layers).properties(height=340)
+
+
+DISTRIBUTION_EXPLAINED = """
+Every bar is a share of all the judges' marks in this round: for each finalist, how far each judge's mark was
+from that finalist's result ({unit}). The blue line traces the shape of the bars.
+- **Min / Max**: the closest and furthest any judge was. **Median**: half the marks were closer than this.
+- **Mean** (solid line): the average distance. **Q1 / Q3**: a quarter of the marks were closer than Q1,
+  a quarter further than Q3. The shaded band between them is the **IQR**, the middle half of the marks.
+- **±1 SD** (dotted lines): one standard deviation either side of the mean, showing how spread out the marks are.
+"""
 
 
 FINAL_ROUND = 4
