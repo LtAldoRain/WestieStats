@@ -415,11 +415,25 @@ def placement_round(code, scoring, round_id, dancers):
         show_table(pairs)
 
 
-BAR_COLOR, CURVE_COLOR, MARKER_COLOR = "#84b9f3", "#338ced", "#9c9c9c"
+# Chart colors per theme: bars, curve, stat markers and label text
+CHART_COLORS = {
+    "light": {"bar": "#9dc8f7", "curve": "#1b64be", "marker": "#666666", "text": "#191919"},
+    "dark": {"bar": "#2370cd", "curve": "#84b9f3", "marker": "#9c9c9c", "text": "#efefef"},
+}
+
+
+def chart_colors():
+    """The colors for the theme the viewer is using (light or dark)."""
+    try:
+        theme = st.context.theme.type
+    except Exception:
+        theme = None
+    return CHART_COLORS.get(theme or "dark", CHART_COLORS["dark"])
 
 
 def distance_chart(distances, stats, scoring):
     """Histogram and smoothed curve of every judge's distance from the result, with the stats marked."""
+    colors = chart_colors()
     d = distances.dropna().astype(float)
     n, top_value = len(d), max(float(d.max()), float(stats["max"]), 1.0)
     if scoring == "RP":   # whole places: one bar per distance
@@ -452,8 +466,8 @@ def distance_chart(distances, stats, scoring):
     y_top = max(bars.percent.max(), curve.percent.max()) * 1.35
 
     # Stat markers. Stats with the same value share one label, and labels step down so they don't overlap.
-    markers = [("Min", stats["min"]), ("Q1", stats.q1), ("Median", stats["median"]), ("Mean", stats["mean"]),
-               ("Q3", stats.q3), ("Max", stats["max"])]
+    markers = [("Min", stats["min"]), ("Q1", stats.q1), ("Mean", stats["mean"]), ("Q3", stats.q3),
+               ("Max", stats["max"])]
     groups = {}
     for name, value in markers:
         groups.setdefault(round(float(value), 2), []).append(name)
@@ -461,9 +475,6 @@ def distance_chart(distances, stats, scoring):
                           for v, names in sorted(groups.items())])
     rules["y"] = [y_top * (0.97 - 0.09 * (i % 3)) for i in range(len(rules))]
     rules["dash"] = rules.stat.str.contains("Mean")
-    sd = pd.DataFrame([{"value": v, "text": t} for v, t in
-                       [(stats["mean"] - stats.sd, "−1 SD"), (stats["mean"] + stats.sd, "+1 SD")]
-                       if v >= 0 and stats.sd > 0])
 
     x = alt.X("distance:Q", title=f"Distance from Result ({'places' if scoring == 'RP' else 'points'})",
               scale=alt.Scale(domain=[-0.5 if scoring == "RP" else 0, top_value * 1.05], nice=False),
@@ -471,41 +482,35 @@ def distance_chart(distances, stats, scoring):
     y_scale = alt.Scale(domain=[0, y_top], nice=False)
     y_axis = alt.Axis(title="Share of Judges' Marks (%)")
     iqr = alt.Chart(pd.DataFrame({"start": [stats.q1], "end": [stats.q3]})).mark_rect(
-        color=MARKER_COLOR, opacity=0.15).encode(x="start:Q", x2="end:Q")
-    hist = alt.Chart(bars).mark_bar(color=BAR_COLOR, cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+        color=colors["marker"], opacity=0.15).encode(x="start:Q", x2="end:Q")
+    hist = alt.Chart(bars).mark_bar(color=colors["bar"], cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
         x=alt.X("start:Q"), x2="end:Q",
         y=alt.Y("percent:Q", scale=y_scale, axis=y_axis), y2="zero:Q",
         tooltip=[alt.Tooltip("label:N", title="Distance"), alt.Tooltip("count:Q", title="Marks"),
                  alt.Tooltip("percent:Q", title="Share (%)", format=".1f")])
-    line = alt.Chart(curve).mark_line(color=CURVE_COLOR, strokeWidth=2, interpolate="monotone").encode(
+    line = alt.Chart(curve).mark_line(color=colors["curve"], strokeWidth=2, interpolate="monotone").encode(
         x=x, y=alt.Y("percent:Q", scale=y_scale, axis=y_axis))
-    rule = alt.Chart(rules).mark_rule(color=MARKER_COLOR, strokeWidth=1.5).encode(
+    rule = alt.Chart(rules).mark_rule(color=colors["marker"], strokeWidth=1.5).encode(
         x="value:Q", strokeDash=alt.condition("datum.dash", alt.value([1, 0]), alt.value([4, 3])),
         tooltip=[alt.Tooltip("stat:N", title="Stat"), alt.Tooltip("value:Q", title="Value", format=".2f")])
-    label = alt.Chart(rules).mark_text(align="left", dx=4, fontSize=12, fontWeight="bold").encode(
+    label = alt.Chart(rules).mark_text(align="left", dx=4, fontSize=12, fontWeight="bold", color=colors["text"]).encode(
         x="value:Q", y=alt.Y("y:Q", scale=y_scale, axis=y_axis), text="text:N")
-    layers = [iqr, hist, line, rule, label]
-    if len(sd):
-        layers.append(alt.Chart(sd).mark_rule(color=MARKER_COLOR, strokeDash=[2, 4], strokeWidth=1).encode(x="value:Q"))
-        layers.append(alt.Chart(sd.assign(y=y_top * 0.68)).mark_text(align="left", dx=4, fontSize=11).encode(
-            x="value:Q", y=alt.Y("y:Q", scale=y_scale, axis=y_axis), text="text:N"))
-    return alt.layer(*layers).properties(height=340)
+    return alt.layer(iqr, hist, line, rule, label).properties(height=340)
 
 
 COUPLE_EXPLAINED = """
 Each bar is a share of this couple's {judges} judges' marks: how far each judge's mark was from where the couple
 placed ({unit}). The markers are the couple's stats from the table: **Min / Max** (closest and furthest judge),
-**Median**, **Mean** (solid line), **Q1 / Q3** with the **IQR** shaded between them, and **±1 SD** (dotted lines).
+**Mean** (solid line), and **Q1 / Q3** with the **IQR** shaded between them.
 [See every couple in this round]({link}).
 """
 
 DISTRIBUTION_EXPLAINED = """
 Every bar is a share of all the judges' marks in this round: for each finalist, how far each judge's mark was
 from that finalist's result ({unit}). The blue line traces the shape of the bars.
-- **Min / Max**: the closest and furthest any judge was. **Median**: half the marks were closer than this.
+- **Min / Max**: the closest and furthest any judge was.
 - **Mean** (solid line): the average distance. **Q1 / Q3**: a quarter of the marks were closer than Q1,
   a quarter further than Q3. The shaded band between them is the **IQR**, the middle half of the marks.
-- **±1 SD** (dotted lines): one standard deviation either side of the mean, showing how spread out the marks are.
 """
 
 
@@ -588,7 +593,7 @@ def couple_chart(row, scoring):
     title = f"**{row['name']} · {row.event} {row.year} · {row['round']} · Place {row.placement}**"
     marks = query("SELECT distance FROM `{ds}.judge_marks` WHERE full_code = @code AND placement = @place",
                   code=row.full_code, place=int(row.placement)) if pd.notna(row.placement) else pd.DataFrame()
-    stats = row[["min", "q1", "median", "mean", "q3", "max", "sd"]].astype(float).fillna({"sd": 0.0})
+    stats = row[["min", "q1", "mean", "q3", "max"]].astype(float)
     if marks.empty or stats.isna().any():
         st.info("There are no judge marks for this result, so it can't be charted.")
         return
@@ -614,7 +619,8 @@ PLACEMENT_EXPLAINED = """
 - **Finals**: finals danced. **Wins**: 1st place in a final. **Podiums**: 1st, 2nd or 3rd in a final.
 - **Best Place / Avg Place**: their best and average place in finals. **Win %**: Wins ÷ Finals.
 - **Avg Finalists**: the average number of entries in those finals.
-- **Place**: where they finished in that round. **Entries**: how many competitors were in it.
+- **Place**: where they finished in that round. **Judges**: how many judges marked it.
+  **Entries**: how many competitors were in it.
 
 The judge stats measure how far each judge's mark was from the dancer's result, in {unit}.
 0 means the judge matched the result exactly.
@@ -682,7 +688,7 @@ def placement_section(rows, title, explanation):
         table[["avg_place", "avg_field"]] = table[["avg_place", "avg_field"]].round(1)
         show_table(table)
     round_table(rows, rows.scoring.iloc[0],
-                ROUND_COLUMNS + ["placement", "size", "mean", "min", "q1", "q3", "max", "iqr"])
+                ROUND_COLUMNS + ["placement", "num_judges", "size", "mean", "min", "q1", "q3", "max", "iqr"])
 
 
 def dancer_stats():
