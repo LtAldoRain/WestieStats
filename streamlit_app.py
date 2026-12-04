@@ -156,11 +156,11 @@ def judge_profile():
 
     st.subheader("Finals")
     st.dataframe(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]),
-                 hide_index=True, use_container_width=True,
+                 hide_index=True, width="stretch",
                  column_config={"mean": st.column_config.NumberColumn("avg distance", format="%.2f")})
     st.subheader("Callback rounds")
     st.dataframe(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
-                 hide_index=True, use_container_width=True,
+                 hide_index=True, width="stretch",
                  column_config={"percent_correct": st.column_config.NumberColumn("% correct", format="%.1f")})
 
 
@@ -192,10 +192,10 @@ def event_results():
     st.subheader("Finals")
     st.caption("Average distance between each judge's placement and the final placement. Lower means more agreement.")
     st.dataframe(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]),
-                 hide_index=True, use_container_width=True)
+                 hide_index=True, width="stretch")
     st.subheader("Callback rounds")
     st.dataframe(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
-                 hide_index=True, use_container_width=True)
+                 hide_index=True, width="stretch")
 
     codes = finals.full_code.tolist() + callbacks.full_code.tolist()
     code = st.selectbox("Judges in one round", codes, index=None, placeholder="Pick a round…")
@@ -238,7 +238,7 @@ def judge_pairs():
             return
         st.metric("Finals together", len(rows))
         st.metric("Average distance", f"{rows['mean'].mean():.2f}")
-        st.dataframe(rows, hide_index=True, use_container_width=True)
+        st.dataframe(rows, hide_index=True, width="stretch")
         return
 
     minimum = st.slider("Only judges they've shared at least this many finals with", 1, 20, 3)
@@ -254,9 +254,71 @@ def judge_pairs():
         return
     left, right = st.columns(2)
     left.subheader("Agreed with most")
-    left.dataframe(similar.head(10), hide_index=True, use_container_width=True)
+    left.dataframe(similar.head(10), hide_index=True, width="stretch")
     right.subheader("Agreed with least")
-    right.dataframe(similar.tail(10).iloc[::-1], hide_index=True, use_container_width=True)
+    right.dataframe(similar.tail(10).iloc[::-1], hide_index=True, width="stretch")
+
+
+FINAL_ROUND = 4
+WIN_HELP = ("A win is 1st place in a final (RP or RW scoring). Each partner of a winning couple gets the win. "
+            "Placements in RP or RW prelims are not counted as wins.")
+YEAR_COLUMNS = {"first_year": st.column_config.NumberColumn(format="%d"),
+                "last_year": st.column_config.NumberColumn(format="%d")}
+
+
+def callback_section(rows):
+    """Stats for YN rounds: judges vote yes/no, and the dancer either advances or is out."""
+    st.subheader("Callback rounds (YN)")
+    st.caption("Judges vote yes or no on each dancer. Advanced means they were called back to the next round.")
+    if rows.empty:
+        st.info("No YN rounds for these dancers.")
+        return
+    cols = st.columns(3)
+    cols[0].metric("Rounds", len(rows))
+    cols[1].metric("Advanced", int(rows.advanced.sum()))
+    cols[2].metric("Callback rate", f"{100 * rows.advanced.mean():.0f}%",
+                   help="Share of YN rounds where they were called back.")
+    table = rows.groupby("name").agg(
+        rounds=("full_code", "size"), advanced=("advanced", "sum"),
+        prelims=("round_id", lambda s: int((s == 1).sum())),
+        quarters=("round_id", lambda s: int((s == 3).sum())),
+        semis=("round_id", lambda s: int((s == 2).sum())),
+    ).reset_index()
+    table["callback_rate"] = (100 * table.advanced / table.rounds).round(0)
+    st.dataframe(table, hide_index=True, width="stretch",
+                 column_config={"callback_rate": st.column_config.NumberColumn("callback %", format="%.0f%%")})
+
+
+def placement_section(rows, title, explanation):
+    """Stats for RP or RW rounds, where every dancer gets a place."""
+    st.subheader(title)
+    st.caption(explanation)
+    if rows.empty:
+        st.info(f"No {title.split('(')[-1].rstrip(')')} rounds for these dancers.")
+        return
+    finals = rows[rows.round_id == FINAL_ROUND]
+    others = len(rows) - len(finals)
+    cols = st.columns(4)
+    cols[0].metric("Finals", len(finals))
+    cols[1].metric("Wins", int((finals.placement == 1).sum()), help=WIN_HELP)
+    cols[2].metric("Podiums", int((finals.placement <= 3).sum()), help="1st, 2nd or 3rd place in a final.")
+    cols[3].metric("Average place", f"{finals.placement.mean():.1f}" if len(finals) else "–",
+                   help="Average place in finals. Lower is better.")
+    if others:
+        st.caption(f"Also {others} non-final rounds scored this way (placed but not counted as wins).")
+    if finals.empty:
+        return
+    table = finals.groupby("name").agg(
+        finals=("full_code", "size"), wins=("placement", lambda s: int((s == 1).sum())),
+        podiums=("placement", lambda s: int((s <= 3).sum())), best_place=("placement", "min"),
+        avg_place=("placement", "mean"), avg_field=("size", "mean"),
+    ).reset_index()
+    table["win_rate"] = (100 * table.wins / table.finals).round(0)
+    table[["avg_place", "avg_field"]] = table[["avg_place", "avg_field"]].round(1)
+    st.dataframe(table, hide_index=True, width="stretch",
+                 column_config={"win_rate": st.column_config.NumberColumn("win %", format="%.0f%%"),
+                                "avg_field": st.column_config.NumberColumn("avg finalists",
+                                                                           help="Average number in the final.")})
 
 
 def dancer_stats():
@@ -283,34 +345,31 @@ def dancer_stats():
     """, keys=keys)
     names = dict(zip(dancers.dancer_key, dancers.name))
     rows["name"] = rows.dancer_key.map(names)
-    finals = rows[rows.placement.notna()]
-    callbacks = rows[rows.advanced.notna()]
+    finals = rows[(rows.round_id == FINAL_ROUND) & rows.placement.notna()]
 
-    cols = st.columns(5)
+    cols = st.columns(4)
     cols[0].metric("Events", rows[["event", "year"]].drop_duplicates().shape[0])
-    cols[1].metric("Rounds", len(rows))
-    cols[2].metric("Finals", len(finals))
-    cols[3].metric("Wins", int((finals.placement == 1).sum()))
-    if len(callbacks):
-        cols[4].metric("Callback rate", f"{100 * callbacks.advanced.mean():.0f}%",
-                       help="Share of callback rounds (prelims, quarters, semis) where they advanced.")
+    cols[1].metric("Scored rounds", len(rows))
+    cols[2].metric("Finals", len(finals), help="Finals scored by relative placement (RP) or average score (RW).")
+    cols[3].metric("Wins", int((finals.placement == 1).sum()), help=WIN_HELP)
 
     st.subheader("By dancer")
-    summary = rows.groupby("name").agg(
+    overview_table = rows.groupby("name").agg(
         events=("event", lambda s: rows.loc[s.index, ["event", "year"]].drop_duplicates().shape[0]),
-        first_year=("year", "min"), last_year=("year", "max"), rounds=("full_code", "size"),
-        callback_rounds=("advanced", "count"), advanced=("advanced", "sum"),
-        finals=("placement", "count"),
-        wins=("placement", lambda s: int((s == 1).sum())), podiums=("placement", lambda s: int((s <= 3).sum())),
-        best_place=("placement", "min"), avg_place=("placement", "mean"),
+        first_year=("year", "min"), last_year=("year", "max"), scored_rounds=("full_code", "size"),
         divisions=("division", lambda s: ", ".join(sorted(set(s.dropna())))),
     ).reset_index()
-    summary["callback_rate"] = (100 * summary.advanced / summary.callback_rounds).round(0)
-    summary["avg_place"] = summary.avg_place.round(1)
-    st.dataframe(summary.drop(columns=["advanced"]), hide_index=True, use_container_width=True,
-                 column_config={"callback_rate": st.column_config.NumberColumn("callback %", format="%.0f%%"),
-                                "first_year": st.column_config.NumberColumn(format="%d"),
-                                "last_year": st.column_config.NumberColumn(format="%d")})
+    st.dataframe(overview_table, hide_index=True, width="stretch", column_config=YEAR_COLUMNS)
+
+    st.divider()
+    callback_section(rows[rows.scoring == "YN"])
+    st.divider()
+    placement_section(rows[rows.scoring == "RP"], "Relative placement (RP)",
+                      "Judges rank every couple; places come from the majority of judges' rankings.")
+    st.divider()
+    placement_section(rows[rows.scoring == "RW"], "Average score (RW)",
+                      "Judges give each couple a score; places come from the average score.")
+    st.divider()
 
     if len(keys) > 1:
         shared = rows.groupby("full_code").filter(lambda g: g.dancer_key.nunique() > 1)
@@ -319,14 +378,14 @@ def dancer_stats():
             together = shared.groupby(["year", "event", "full_code"]).agg(
                 dancers=("name", lambda s: ", ".join(sorted(set(s))))).reset_index()
             st.dataframe(together.sort_values(["year", "event"], ascending=[False, True]),
-                         hide_index=True, use_container_width=True)
+                         hide_index=True, width="stretch")
 
     st.subheader("Every round")
     rows["result"] = rows.placement.map(lambda p: f"Place {int(p)}" if pd.notna(p) else None)
     rows.loc[rows.advanced.notna(), "result"] = rows.advanced.map({True: "Advanced", False: "Out"})
     table = rows.assign(round=round_label(rows))[
-        ["name", "year", "event", "full_code", "round", "dancer_role", "partner", "result", "size"]]
-    st.dataframe(table, hide_index=True, use_container_width=True,
+        ["name", "year", "event", "full_code", "round", "scoring", "dancer_role", "partner", "result", "size"]]
+    st.dataframe(table, hide_index=True, width="stretch",
                  column_config={"year": st.column_config.NumberColumn(format="%d"),
                                 "dancer_role": "role", "size": "entries"})
     st.download_button("Download as CSV", table.to_csv(index=False).encode("utf-8"),
