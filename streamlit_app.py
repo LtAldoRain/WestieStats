@@ -442,6 +442,32 @@ def show_table(df):
     st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=STAT_COLUMNS)
 
 
+# Parts of the FullCode a round table can be filtered by: (column, label)
+CODE_PARTS = [("event", "Event"), ("year", "Year"), ("comp_type", "Comp Type"), ("division", "Division"),
+              ("role", "Role"), ("round_name", "Round")]
+BLANK = "(none)"
+ROUND_COLUMNS = ["name", "year", "event", "full_code", "round", "dancer_role", "partner"]
+
+
+def round_table(rows, scoring, columns):
+    """Every round of one scoring type, with multi-select filters on the parts of the FullCode."""
+    st.markdown(f"**Every {scoring} round**")
+    parts = rows.assign(role=rows.role.fillna(BLANK), division=rows.division.fillna(BLANK))
+    keep = pd.Series(True, index=rows.index)
+    filters = st.columns(len(CODE_PARTS))
+    for box, (column, label) in zip(filters, CODE_PARTS):
+        values = parts[column].dropna().unique().tolist()
+        values = sorted(values, reverse=column == "year")
+        picked = box.multiselect(label, values, key=f"filter_{scoring}_{column}", placeholder="All")
+        if picked:
+            keep &= parts[column].isin(picked)
+    table = rows.loc[keep, columns]
+    st.caption(f"{len(table)} of {len(rows)} rounds")
+    show_table(table)
+    st.download_button(f"Download these {scoring} rounds as CSV", readable(table).to_csv(index=False).encode("utf-8"),
+                       file_name=f"dancer_rounds_{scoring}.csv", mime="text/csv", key=f"csv_{scoring}")
+
+
 def callback_section(rows):
     """Stats for YN rounds: judges vote yes/no, and the dancer either advances or is out."""
     st.subheader("Callback rounds (YN)")
@@ -462,6 +488,7 @@ def callback_section(rows):
     ).reset_index()
     table["callback_rate"] = (100 * table.advanced / table.rounds).round(0)
     show_table(table)
+    round_table(rows, "YN", ROUND_COLUMNS + ["result", "size"])
 
 
 def placement_section(rows, title, explanation):
@@ -481,16 +508,16 @@ def placement_section(rows, title, explanation):
                    help="Average place in finals. Lower is better.")
     if others:
         st.caption(f"Also {others} non-final rounds scored this way (placed but not counted as wins).")
-    if finals.empty:
-        return
-    table = finals.groupby("name").agg(
-        finals=("full_code", "size"), wins=("placement", lambda s: int((s == 1).sum())),
-        podiums=("placement", lambda s: int((s <= 3).sum())), best_place=("placement", "min"),
-        avg_place=("placement", "mean"), avg_field=("size", "mean"),
-    ).reset_index()
-    table["win_rate"] = (100 * table.wins / table.finals).round(0)
-    table[["avg_place", "avg_field"]] = table[["avg_place", "avg_field"]].round(1)
-    show_table(table)
+    if len(finals):
+        table = finals.groupby("name").agg(
+            finals=("full_code", "size"), wins=("placement", lambda s: int((s == 1).sum())),
+            podiums=("placement", lambda s: int((s <= 3).sum())), best_place=("placement", "min"),
+            avg_place=("placement", "mean"), avg_field=("size", "mean"),
+        ).reset_index()
+        table["win_rate"] = (100 * table.wins / table.finals).round(0)
+        table[["avg_place", "avg_field"]] = table[["avg_place", "avg_field"]].round(1)
+        show_table(table)
+    round_table(rows, rows.scoring.iloc[0], ROUND_COLUMNS + ["placement", "size", "mean", "q1", "q3", "iqr"])
 
 
 def dancer_stats():
@@ -537,6 +564,11 @@ def dancer_stats():
     ).reset_index()
     show_table(overview_table)
 
+    rows["round_name"] = rows["round"]
+    rows["round"] = round_label(rows)
+    rows["result"] = rows.advanced.map({True: "Advanced", False: "Out"})
+    rows["iqr"] = rows.q3 - rows.q1
+
     st.divider()
     callback_section(rows[rows.scoring == "YN"])
     st.divider()
@@ -545,32 +577,15 @@ def dancer_stats():
     st.divider()
     placement_section(rows[rows.scoring == "RW"], "Average score (RW)",
                       "Judges give each couple a score; places come from the average score.")
-    st.divider()
 
     if len(keys) > 1:
+        st.divider()
         shared = rows.groupby("full_code").filter(lambda g: g.dancer_key.nunique() > 1)
         if not shared.empty:
             st.subheader("Rounds they shared")
             together = shared.groupby(["year", "event", "full_code"]).agg(
                 dancers=("name", lambda s: ", ".join(sorted(set(s))))).reset_index()
             show_table(together.sort_values(["year", "event"], ascending=[False, True]))
-
-    st.subheader("Every round")
-    rows["round"] = round_label(rows)
-    rows["result"] = rows.advanced.map({True: "Advanced", False: "Out"})
-    rows["iqr"] = rows.q3 - rows.q1
-    base = ["name", "year", "event", "full_code", "round", "dancer_role", "partner"]
-    for scoring, title, columns in [
-            ("YN", "Callback rounds (YN)", base + ["result", "size"]),
-            ("RP", "Relative placement (RP)", base + ["placement", "size", "mean", "q1", "q3", "iqr"]),
-            ("RW", "Average score (RW)", base + ["placement", "size", "mean", "q1", "q3", "iqr"])]:
-        table = rows.loc[rows.scoring == scoring, columns]
-        if table.empty:
-            continue
-        st.markdown(f"**{title}** · {len(table)} rounds")
-        show_table(table)
-        st.download_button(f"Download {scoring} rounds as CSV", readable(table).to_csv(index=False).encode("utf-8"),
-                           file_name=f"dancer_rounds_{scoring}.csv", mime="text/csv", key=f"csv_{scoring}")
 
 
 PAGES = {"Overview": overview, "Judge profile": judge_profile, "Event results": event_results,
