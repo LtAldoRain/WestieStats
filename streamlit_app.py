@@ -321,10 +321,57 @@ def round_summary():
     st.subheader(f"{info.event} {info.year} · {round_label(in_event[in_event.full_code == code]).iloc[0]}")
     st.caption(f"`{code}`  ·  scored {scoring}")
     dancers = query("""
-        SELECT dancer, dancer_role, partner, placement, advanced, num_judges, yes_votes FROM `{ds}.dancer_rounds`
-        WHERE full_code = @code
+        SELECT entry_no, dancer, dancer_role, partner, placement, advanced, num_judges, yes_votes
+        FROM `{ds}.dancer_rounds` WHERE full_code = @code
     """, code=code)
     (callback_round if scoring == "YN" else placement_round)(code, scoring, int(info.round_id), dancers)
+    raw_results_table(code)
+
+
+def mark_text(value):
+    """A judge's mark as the results sheet shows it: 10, 4.5, 3."""
+    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+
+def raw_results_table(code):
+    """The round exactly as the results sheet showed it: every original column, in order.
+
+    raw_results holds the header (row 0) and every non-judge cell; the judges' marks come from
+    judge_marks, where judge_no n is the n-th judge column and entry_no is the row.
+    """
+    cells = query("SELECT row_no, col_no, `column`, value FROM `{ds}.raw_results` WHERE full_code = @code", code=code)
+    if cells.empty:
+        return
+    marks = query("SELECT entry_no, judge_no, mark FROM `{ds}.judge_marks` WHERE full_code = @code AND mark IS NOT NULL",
+                  code=code)
+    header = cells[cells.row_no == 0].sort_values("col_no")
+    judge_columns = header.loc[header.value == "judge", "col_no"].tolist()
+    body = cells[cells.row_no > 0]
+    grid = body.pivot(index="row_no", columns="col_no", values="value") if len(body) else pd.DataFrame()
+    last = int(max(body.row_no.max() if len(body) else 0, marks.entry_no.max() if len(marks) else 0))
+    grid = grid.reindex(index=range(1, last + 1), columns=header.col_no.tolist())
+    if len(marks):
+        marks = marks[marks.judge_no.between(1, len(judge_columns))]
+        placed = pd.DataFrame({"row_no": marks.entry_no.astype(int),
+                               "col_no": [judge_columns[int(n) - 1] for n in marks.judge_no],
+                               "value": marks.mark.map(mark_text)})
+        placed = placed.drop_duplicates(["row_no", "col_no"]).pivot(index="row_no", columns="col_no", values="value")
+        grid = grid.combine_first(placed).reindex(index=grid.index, columns=grid.columns)
+    # Blank headers come through as "Unnamed: 3"; show them blank (each one unique, so the table can show them)
+    names, blanks = [], 0
+    for name in header.column:
+        if str(name).startswith("Unnamed"):
+            blanks += 1
+            name = " " * blanks
+        names.append(name)
+    grid.columns = names
+    grid = grid.fillna("")
+    st.markdown("**Raw Results**")
+    st.caption("The round as the results sheet showed it, with every original column. "
+               "Columns named after judges hold their marks.")
+    st.dataframe(grid, hide_index=True, width="stretch")
+    st.download_button("Download the raw results as CSV", grid.to_csv(index=False).encode("utf-8"),
+                       file_name=f"{code}.csv", mime="text/csv", key="raw_csv")
 
 
 def callback_round(code, scoring, round_id, dancers):
@@ -371,7 +418,10 @@ def placement_round(code, scoring, round_id, dancers):
     cols[4].metric("IQR", f"{stats.q3 - stats.q1:.2f}", help=f"Q3 ({stats.q3:.2f}) minus Q1 ({stats.q1:.2f}).")
     cols[5].metric("Tier", "–" if pd.isna(stats.tier) else int(stats.tier))
 
-    marks = query("SELECT distance FROM `{ds}.judge_marks` WHERE full_code = @code", code=code)
+    marks = query("""
+        SELECT m.distance FROM `{ds}.judge_marks` m JOIN `{ds}.dancer_rp` d USING (full_code, entry_no)
+        WHERE m.full_code = @code AND d.placement IS NOT NULL AND m.distance IS NOT NULL
+    """, code=code)
     if len(marks):
         st.markdown("**Distribution of Judge Distances**")
         st.altair_chart(distance_chart(marks.distance, stats, scoring), width="stretch")
@@ -382,18 +432,14 @@ def placement_round(code, scoring, round_id, dancers):
         FROM `{ds}.judge_rp` r JOIN `{ds}.judges` j USING (judge_id)
         WHERE r.full_code = @code ORDER BY r.mean
     """, code=code)
-    finalists = query("""
-        SELECT placement, AVG(mean) AS mean, AVG(min) AS min, AVG(q1) AS q1, AVG(q3) AS q3, AVG(max) AS max
-        FROM `{ds}.dancer_rp`
-        WHERE full_code = @code GROUP BY placement
+    # One row per finalist entry: "Leader & Follower", or "Am & Pro" in pro-am divisions
+    results = query("""
+        SELECT placement, entry_no, ARRAY_TO_STRING(ARRAY(SELECT n FROM UNNEST([dancer1, dancer2]) n WHERE n IS NOT NULL), ' & ')
+                 AS dancers, mean, min, q1, q3, max
+        FROM `{ds}.dancer_rp` WHERE full_code = @code ORDER BY placement IS NULL, placement, entry_no
     """, code=code)
-    # One row per place: "Leader & Follower", or "Am & Pro" in pro-am divisions
-    order = dancers.assign(lead=dancers.dancer_role.isin(["L", "Am"])).sort_values(["placement", "lead"],
-                                                                                  ascending=[True, False])
-    names = order.groupby("placement").dancer.agg(" & ".join).rename("dancers").reset_index()
-    results = finalists.merge(names, on="placement", how="outer").sort_values("placement")
     results["iqr"] = results.q3 - results.q1
-    results["dancers"] = results.dancers.fillna("(names not available)")
+    results["dancers"] = results.dancers.replace("", None).fillna("(names not available)")
 
     st.markdown("**Results**")
     st.caption(f"Mean, Min, Q1, Q3, Max and IQR: how far the judges' marks were from each result, in {unit}.")
@@ -591,8 +637,10 @@ def round_table(rows, scoring, columns):
 def couple_chart(row, scoring):
     """The distribution chart for one dancer's result in one RP or RW round."""
     title = f"**{row['name']} · {row.event} {row.year} · {row['round']} · Place {row.placement}**"
-    marks = query("SELECT distance FROM `{ds}.judge_marks` WHERE full_code = @code AND placement = @place",
-                  code=row.full_code, place=int(row.placement)) if pd.notna(row.placement) else pd.DataFrame()
+    marks = query("""
+        SELECT distance FROM `{ds}.judge_marks`
+        WHERE full_code = @code AND entry_no = @entry AND distance IS NOT NULL
+    """, code=row.full_code, entry=int(row.entry_no)) if pd.notna(row.entry_no) and pd.notna(row.placement) else pd.DataFrame()
     stats = row[["min", "q1", "mean", "q3", "max"]].astype(float)
     if marks.empty or stats.isna().any():
         st.info("There are no judge marks for this result, so it can't be charted.")
@@ -708,13 +756,10 @@ def dancer_stats():
     rows = query(f"""
         SELECT r.dancer_key, r.dancer, r.year, e.name AS event, r.full_code, r.comp_type, d.code AS division,
                r.role, ro.name AS round, r.round_id, r.scoring, r.dancer_role, r.partner, r.placement,
-               r.advanced, r.num_judges, r.yes_votes, r.size, s.mean, s.min, s.q1, s.q3, s.max, s.median, s.sd
+               r.advanced, r.num_judges, r.yes_votes, r.size, r.entry_no,
+               -- How far the judges were from this finalist's result (RP/RW rounds)
+               r.mean, r.min, r.q1, r.q3, r.max, r.median, r.sd
         FROM `{{ds}}.dancer_rounds` r {NAMES}
-        -- How far the judges were from this finalist's result (one row per finalist; ties averaged)
-        LEFT JOIN (SELECT full_code, placement, AVG(mean) AS mean, AVG(min) AS min, AVG(q1) AS q1,
-                          AVG(q3) AS q3, AVG(max) AS max, AVG(median) AS median, AVG(sd) AS sd
-                   FROM `{{ds}}.dancer_rp` GROUP BY full_code, placement) s
-               ON s.full_code = r.full_code AND s.placement = r.placement
         WHERE r.dancer_key IN UNNEST(@keys)
         ORDER BY r.year DESC, event, r.full_code
     """, keys=keys)
