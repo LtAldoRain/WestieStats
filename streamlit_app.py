@@ -380,8 +380,9 @@ def placement_round(code, scoring, round_id, dancers):
         SELECT placement, AVG(mean) AS mean, AVG(q1) AS q1, AVG(q3) AS q3 FROM `{ds}.dancer_rp`
         WHERE full_code = @code GROUP BY placement
     """, code=code)
-    # One row per place: "Leader & Follower"
-    order = dancers.assign(lead=dancers.dancer_role.ne("F")).sort_values(["placement", "lead"], ascending=[True, False])
+    # One row per place: "Leader & Follower", or "Am & Pro" in pro-am divisions
+    order = dancers.assign(lead=dancers.dancer_role.isin(["L", "Am"])).sort_values(["placement", "lead"],
+                                                                                  ascending=[True, False])
     names = order.groupby("placement").dancer.agg(" & ".join).rename("dancers").reset_index()
     results = finalists.merge(names, on="placement", how="outer").sort_values("placement")
     results["iqr"] = results.q3 - results.q1
