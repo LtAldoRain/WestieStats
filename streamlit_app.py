@@ -6,6 +6,7 @@ Hosted:  Streamlit Community Cloud. Paste the service account key into the app's
          Settings -> Secrets as a [gcp_service_account] table (see .streamlit/secrets.toml.example).
 """
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 import pandas as pd
 import streamlit as st
@@ -59,6 +60,32 @@ def round_label(df):
     """JJ NO L PRELIM -> a readable label for tables."""
     role = df["role"].fillna("")
     return (df["comp_type"] + " " + df["division"].fillna("?") + " " + role + " " + df["round"].fillna("?")).str.replace("  ", " ")
+
+
+ROUND_PAGE = "Round summary"
+
+
+def app_url():
+    """The app's address without any ?query, so links work locally and on Streamlit Cloud."""
+    try:
+        url = urlsplit(st.context.url)
+        path = url.path.split("/~/")[0].rstrip("/") + "/"   # Cloud serves the app under /~/+/
+        return f"{url.scheme}://{url.netloc}{path}"
+    except Exception:
+        return "./"
+
+
+def round_link(code):
+    return f"{app_url()}?page={quote(ROUND_PAGE)}&code={quote(code)}" if isinstance(code, str) else None
+
+
+# Shows the FullCode as the link text; clicking opens that round's summary in a new tab
+LINK_COLUMN = st.column_config.LinkColumn(display_text=r"code=([^&]+)", help="Open this round's summary.")
+
+
+def with_links(df, column="full_code"):
+    """Turn a FullCode column into links to the Round summary page."""
+    return df.assign(**{column: df[column].map(round_link)}) if column in df.columns else df
 
 
 # ---------------------------------------------------------------- pages
@@ -155,13 +182,15 @@ def judge_profile():
         right.line_chart(trend.assign(year=trend.year.astype(str)), x="year", y="percent_correct")
 
     st.subheader("Finals")
-    st.dataframe(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]),
+    st.dataframe(with_links(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"])),
                  hide_index=True, width="stretch",
-                 column_config={"mean": st.column_config.NumberColumn("avg distance", format="%.2f")})
+                 column_config={"mean": st.column_config.NumberColumn("avg distance", format="%.2f"),
+                                "full_code": LINK_COLUMN})
     st.subheader("Callback rounds")
-    st.dataframe(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
+    st.dataframe(with_links(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"])),
                  hide_index=True, width="stretch",
-                 column_config={"percent_correct": st.column_config.NumberColumn("% correct", format="%.1f")})
+                 column_config={"percent_correct": st.column_config.NumberColumn("% correct", format="%.1f"),
+                                "full_code": LINK_COLUMN})
 
 
 def event_results():
@@ -191,11 +220,11 @@ def event_results():
 
     st.subheader("Finals")
     st.caption("Average distance between each judge's placement and the final placement. Lower means more agreement.")
-    st.dataframe(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]),
-                 hide_index=True, width="stretch")
+    st.dataframe(with_links(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"])),
+                 hide_index=True, width="stretch", column_config={"full_code": LINK_COLUMN})
     st.subheader("Callback rounds")
-    st.dataframe(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
-                 hide_index=True, width="stretch")
+    st.dataframe(with_links(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"])),
+                 hide_index=True, width="stretch", column_config={"full_code": LINK_COLUMN})
 
     codes = finals.full_code.tolist() + callbacks.full_code.tolist()
     code = st.selectbox("Judges in one round", codes, index=None, placeholder="Pick a round…")
@@ -259,11 +288,158 @@ def judge_pairs():
     right.dataframe(similar.tail(10).iloc[::-1], hide_index=True, width="stretch")
 
 
+def round_summary():
+    st.header("Round summary")
+    rounds = query(f"""
+        SELECT r.full_code, r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
+               r.round_id, r.scoring
+        FROM (SELECT full_code, year, event_id, comp_type, division_id, role, round_id, scoring FROM `{{ds}}.round_rp`
+              UNION ALL
+              SELECT full_code, year, event_id, comp_type, division_id, role, round_id, 'YN' FROM `{{ds}}.round_yn`) r
+        {NAMES}
+        ORDER BY r.year DESC, event, r.comp_type, division, r.round_id
+    """)
+    rounds["label"] = round_label(rounds) + "  ·  " + rounds.scoring
+
+    # Start on the round named in the link (?code=...), if any
+    wanted = rounds[rounds.full_code == st.query_params.get("code")]
+    start = wanted.iloc[0] if len(wanted) else None
+    years = sorted(rounds.year.unique(), reverse=True)
+    left, middle, right = st.columns([1, 2, 2])
+    year = left.selectbox("Year", years, index=years.index(start.year) if start is not None else 0)
+    in_year = rounds[rounds.year == year]
+    events = list(dict.fromkeys(in_year.event))
+    event = middle.selectbox("Event", events,
+                             index=events.index(start.event) if start is not None and start.event in events else 0)
+    in_event = in_year[in_year.event == event]
+    codes = in_event.full_code.tolist()
+    code = right.selectbox("Round", codes, format_func=dict(zip(in_event.full_code, in_event.label)).get,
+                           index=codes.index(start.full_code) if start is not None and start.full_code in codes else 0)
+    st.query_params["code"] = code          # keep the address shareable
+    info = in_event[in_event.full_code == code].iloc[0]
+    scoring = info.scoring
+    st.subheader(f"{info.event} {info.year} · {round_label(in_event[in_event.full_code == code]).iloc[0]}")
+    st.caption(f"`{code}`  ·  scored {scoring}")
+    dancers = query("""
+        SELECT dancer, dancer_role, partner, placement, advanced FROM `{ds}.dancer_rounds`
+        WHERE full_code = @code
+    """, code=code)
+    (callback_round if scoring == "YN" else placement_round)(code, scoring, int(info.round_id), dancers)
+
+
+def callback_round(code, scoring, round_id, dancers):
+    stats = query("SELECT * FROM `{ds}.round_yn` WHERE full_code = @code", code=code).iloc[0]
+    overall = query("SELECT 100 * SUM(correct) / SUM(total) AS pct FROM `{ds}.round_yn` WHERE round_id = @r",
+                    r=round_id).iloc[0].pct
+    cols = st.columns(5)
+    cols[0].metric("Entries", int(stats["size"]))
+    cols[1].metric("Judges", int(stats.num_judges))
+    cols[2].metric("Advanced", int(dancers.advanced.sum()) if len(dancers) else "–")
+    cols[3].metric("Callback accuracy", f"{stats.percent_correct:.1f}%", f"{stats.percent_correct - overall:+.1f}",
+                   help=f"Share of the judges' yes marks that went to dancers who advanced. "
+                        f"The change is against the average of every round of this type ({overall:.1f}%).")
+    cols[4].metric("Tier", "–" if pd.isna(stats.tier) else int(stats.tier))
+
+    judges = query("""
+        SELECT j.name AS judge, r.correct, r.total, r.percent_correct FROM `{ds}.judge_yn` r
+        JOIN `{ds}.judges` j USING (judge_id) WHERE r.full_code = @code ORDER BY r.percent_correct DESC
+    """, code=code)
+    left, right = st.columns(2)
+    left.markdown("**Judges**")
+    with left:
+        show_table(judges.rename(columns={"percent_correct": "callback_accuracy"}))
+    right.markdown("**Dancers**")
+    table = dancers.assign(result=dancers.advanced.map({True: "Advanced", False: "Out"}))
+    table = table.sort_values(["advanced", "dancer"], ascending=[False, True])
+    with right:
+        show_table(table[["dancer", "dancer_role", "partner", "result"]])
+
+
+def placement_round(code, scoring, round_id, dancers):
+    stats = query("SELECT * FROM `{ds}.round_rp` WHERE full_code = @code", code=code).iloc[0]
+    overall = query("SELECT AVG(mean) AS mean FROM `{ds}.round_rp` WHERE scoring = @s AND round_id = @r",
+                    s=scoring, r=round_id).iloc[0]["mean"]
+    unit = "places" if scoring == "RP" else "points"
+    cols = st.columns(6)
+    cols[0].metric("Entries", int(stats["size"]))
+    cols[1].metric("Judges", int(stats.num_judges))
+    cols[2].metric("Mean", f"{stats['mean']:.2f}", f"{stats['mean'] - overall:+.2f}", delta_color="inverse",
+                   help=f"Average distance, in {unit}, between each judge's mark and the result. Lower means more "
+                        f"agreement. The change is against the average of every {scoring} round of this type "
+                        f"({overall:.2f}).")
+    cols[3].metric("Median", f"{stats['median']:.2f}")
+    cols[4].metric("IQR", f"{stats.q3 - stats.q1:.2f}", help=f"Q3 ({stats.q3:.2f}) minus Q1 ({stats.q1:.2f}).")
+    cols[5].metric("Tier", "–" if pd.isna(stats.tier) else int(stats.tier))
+
+    judges = query("""
+        SELECT j.name AS judge, r.mean, r.median, r.q1, r.q3, r.q3 - r.q1 AS iqr, r.min, r.max
+        FROM `{ds}.judge_rp` r JOIN `{ds}.judges` j USING (judge_id)
+        WHERE r.full_code = @code ORDER BY r.mean
+    """, code=code)
+    finalists = query("""
+        SELECT placement, AVG(mean) AS mean, AVG(q1) AS q1, AVG(q3) AS q3 FROM `{ds}.dancer_rp`
+        WHERE full_code = @code GROUP BY placement
+    """, code=code)
+    # One row per place: "Leader & Follower"
+    order = dancers.assign(lead=dancers.dancer_role.ne("F")).sort_values(["placement", "lead"], ascending=[True, False])
+    names = order.groupby("placement").dancer.agg(" & ".join).rename("dancers").reset_index()
+    results = finalists.merge(names, on="placement", how="outer").sort_values("placement")
+    results["iqr"] = results.q3 - results.q1
+    results["dancers"] = results.dancers.fillna("(names not available)")
+
+    st.markdown("**Results**")
+    st.caption(f"Mean, Q1, Q3 and IQR: how far the judges' marks were from each result, in {unit}.")
+    show_table(results[["placement", "dancers", "mean", "q1", "q3", "iqr"]])
+    st.markdown("**Judges**")
+    st.caption(f"How far each judge's marks were from the results, in {unit}. Lower means closer to the final result.")
+    show_table(judges)
+    if len(judges):
+        st.bar_chart(judges, x="judge", y="mean", horizontal=True)
+
+    pairs = query("""
+        SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM `{ds}.judge_pairs` p
+        JOIN `{ds}.judges` a ON a.judge_id = p.judge_1_id JOIN `{ds}.judges` b ON b.judge_id = p.judge_2_id
+        WHERE p.full_code = @code ORDER BY p.mean
+    """, code=code)
+    if len(pairs):
+        st.markdown("**Judge pairs**")
+        st.caption("How far apart each pair of judges' placements were. Lower means they agreed more.")
+        show_table(pairs)
+
+
 FINAL_ROUND = 4
 WIN_HELP = ("A win is 1st place in a final (RP or RW scoring). Each partner of a winning couple gets the win. "
             "Placements in RP or RW prelims are not counted as wins.")
-YEAR_COLUMNS = {"first_year": st.column_config.NumberColumn(format="%d"),
-                "last_year": st.column_config.NumberColumn(format="%d")}
+# Readable headers for the Dancer stats tables. Anything not listed becomes Title Case.
+HEADERS = {"full_code": "Full Code", "dancer_role": "Role", "size": "Entries", "callback_rate": "Callback %",
+           "win_rate": "Win %", "avg_field": "Avg Finalists", "avg_place": "Avg Place", "q1": "Q1", "q3": "Q3",
+           "iqr": "IQR", "placement": "Place"}
+DISTANCE_HELP = ("How far the judges' marks were from this dancer's result: their final place for RP, "
+                 "their average score for RW. 0 means every judge agreed with the result.")
+STAT_COLUMNS = {
+    "Year": st.column_config.NumberColumn(format="%d"),
+    "Full Code": LINK_COLUMN,
+    "First Year": st.column_config.NumberColumn(format="%d"),
+    "Last Year": st.column_config.NumberColumn(format="%d"),
+    "Callback %": st.column_config.NumberColumn(format="%.0f%%"),
+    "Win %": st.column_config.NumberColumn(format="%.0f%%"),
+    "Callback Accuracy": st.column_config.NumberColumn(format="%.1f%%"),
+    "Avg Finalists": st.column_config.NumberColumn(help="Average number of entries in the final."),
+    "Mean": st.column_config.NumberColumn(format="%.2f", help="Average distance across the judges. " + DISTANCE_HELP),
+    "Q1": st.column_config.NumberColumn(format="%.2f", help="25th percentile of the judges' distances."),
+    "Q3": st.column_config.NumberColumn(format="%.2f", help="75th percentile of the judges' distances."),
+    "IQR": st.column_config.NumberColumn(format="%.2f",
+                                         help="Q3 minus Q1. Bigger means the judges disagreed more about this dancer."),
+}
+
+
+def readable(df):
+    """Rename snake_case columns to readable headers: full_code -> Full Code."""
+    return df.rename(columns=lambda c: HEADERS.get(c, c.replace("_", " ").title()))
+
+
+def show_table(df):
+    st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=STAT_COLUMNS)
 
 
 def callback_section(rows):
@@ -285,8 +461,7 @@ def callback_section(rows):
         semis=("round_id", lambda s: int((s == 2).sum())),
     ).reset_index()
     table["callback_rate"] = (100 * table.advanced / table.rounds).round(0)
-    st.dataframe(table, hide_index=True, width="stretch",
-                 column_config={"callback_rate": st.column_config.NumberColumn("callback %", format="%.0f%%")})
+    show_table(table)
 
 
 def placement_section(rows, title, explanation):
@@ -315,10 +490,7 @@ def placement_section(rows, title, explanation):
     ).reset_index()
     table["win_rate"] = (100 * table.wins / table.finals).round(0)
     table[["avg_place", "avg_field"]] = table[["avg_place", "avg_field"]].round(1)
-    st.dataframe(table, hide_index=True, width="stretch",
-                 column_config={"win_rate": st.column_config.NumberColumn("win %", format="%.0f%%"),
-                                "avg_field": st.column_config.NumberColumn("avg finalists",
-                                                                           help="Average number in the final.")})
+    show_table(table)
 
 
 def dancer_stats():
@@ -338,8 +510,12 @@ def dancer_stats():
     rows = query(f"""
         SELECT r.dancer_key, r.dancer, r.year, e.name AS event, r.full_code, r.comp_type, d.code AS division,
                r.role, ro.name AS round, r.round_id, r.scoring, r.dancer_role, r.partner, r.placement,
-               r.advanced, r.size
+               r.advanced, r.size, s.mean, s.q1, s.q3
         FROM `{{ds}}.dancer_rounds` r {NAMES}
+        -- How far the judges were from this finalist's result (one row per finalist; ties averaged)
+        LEFT JOIN (SELECT full_code, placement, AVG(mean) AS mean, AVG(q1) AS q1, AVG(q3) AS q3
+                   FROM `{{ds}}.dancer_rp` GROUP BY full_code, placement) s
+               ON s.full_code = r.full_code AND s.placement = r.placement
         WHERE r.dancer_key IN UNNEST(@keys)
         ORDER BY r.year DESC, event, r.full_code
     """, keys=keys)
@@ -359,7 +535,7 @@ def dancer_stats():
         first_year=("year", "min"), last_year=("year", "max"), scored_rounds=("full_code", "size"),
         divisions=("division", lambda s: ", ".join(sorted(set(s.dropna())))),
     ).reset_index()
-    st.dataframe(overview_table, hide_index=True, width="stretch", column_config=YEAR_COLUMNS)
+    show_table(overview_table)
 
     st.divider()
     callback_section(rows[rows.scoring == "YN"])
@@ -377,24 +553,35 @@ def dancer_stats():
             st.subheader("Rounds they shared")
             together = shared.groupby(["year", "event", "full_code"]).agg(
                 dancers=("name", lambda s: ", ".join(sorted(set(s))))).reset_index()
-            st.dataframe(together.sort_values(["year", "event"], ascending=[False, True]),
-                         hide_index=True, width="stretch")
+            show_table(together.sort_values(["year", "event"], ascending=[False, True]))
 
     st.subheader("Every round")
-    rows["result"] = rows.placement.map(lambda p: f"Place {int(p)}" if pd.notna(p) else None)
-    rows.loc[rows.advanced.notna(), "result"] = rows.advanced.map({True: "Advanced", False: "Out"})
-    table = rows.assign(round=round_label(rows))[
-        ["name", "year", "event", "full_code", "round", "scoring", "dancer_role", "partner", "result", "size"]]
-    st.dataframe(table, hide_index=True, width="stretch",
-                 column_config={"year": st.column_config.NumberColumn(format="%d"),
-                                "dancer_role": "role", "size": "entries"})
-    st.download_button("Download as CSV", table.to_csv(index=False).encode("utf-8"),
-                       file_name="dancer_rounds.csv", mime="text/csv")
+    rows["round"] = round_label(rows)
+    rows["result"] = rows.advanced.map({True: "Advanced", False: "Out"})
+    rows["iqr"] = rows.q3 - rows.q1
+    base = ["name", "year", "event", "full_code", "round", "dancer_role", "partner"]
+    for scoring, title, columns in [
+            ("YN", "Callback rounds (YN)", base + ["result", "size"]),
+            ("RP", "Relative placement (RP)", base + ["placement", "size", "mean", "q1", "q3", "iqr"]),
+            ("RW", "Average score (RW)", base + ["placement", "size", "mean", "q1", "q3", "iqr"])]:
+        table = rows.loc[rows.scoring == scoring, columns]
+        if table.empty:
+            continue
+        st.markdown(f"**{title}** · {len(table)} rounds")
+        show_table(table)
+        st.download_button(f"Download {scoring} rounds as CSV", readable(table).to_csv(index=False).encode("utf-8"),
+                           file_name=f"dancer_rounds_{scoring}.csv", mime="text/csv", key=f"csv_{scoring}")
 
 
 PAGES = {"Overview": overview, "Judge profile": judge_profile, "Event results": event_results,
-         "Judge pairs": judge_pairs, "Dancer stats": dancer_stats}
+         ROUND_PAGE: round_summary, "Judge pairs": judge_pairs, "Dancer stats": dancer_stats}
 st.sidebar.title("WCS Judging Results")
-page = st.sidebar.radio("Page", list(PAGES))
+# Links can open a page directly: ?page=Round+summary&code=...
+names = list(PAGES)
+linked = st.query_params.get("page")
+page = st.sidebar.radio("Page", names, index=names.index(linked) if linked in names else 0)
+if page != linked:
+    st.query_params.clear()
+    st.query_params["page"] = page
 st.sidebar.caption("Data: event-results-prod · wcs_results")
 PAGES[page]()
