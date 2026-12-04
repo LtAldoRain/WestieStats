@@ -462,7 +462,8 @@ def distance_chart(distances, stats, scoring):
     rules["y"] = [y_top * (0.97 - 0.09 * (i % 3)) for i in range(len(rules))]
     rules["dash"] = rules.stat.str.contains("Mean")
     sd = pd.DataFrame([{"value": v, "text": t} for v, t in
-                       [(stats["mean"] - stats.sd, "−1 SD"), (stats["mean"] + stats.sd, "+1 SD")] if v >= 0])
+                       [(stats["mean"] - stats.sd, "−1 SD"), (stats["mean"] + stats.sd, "+1 SD")]
+                       if v >= 0 and stats.sd > 0])
 
     x = alt.X("distance:Q", title=f"Distance from Result ({'places' if scoring == 'RP' else 'points'})",
               scale=alt.Scale(domain=[-0.5 if scoring == "RP" else 0, top_value * 1.05], nice=False),
@@ -490,6 +491,13 @@ def distance_chart(distances, stats, scoring):
             x="value:Q", y=alt.Y("y:Q", scale=y_scale, axis=y_axis), text="text:N"))
     return alt.layer(*layers).properties(height=340)
 
+
+COUPLE_EXPLAINED = """
+Each bar is a share of this couple's {judges} judges' marks: how far each judge's mark was from where the couple
+placed ({unit}). The markers are the couple's stats from the table: **Min / Max** (closest and furthest judge),
+**Median**, **Mean** (solid line), **Q1 / Q3** with the **IQR** shaded between them, and **±1 SD** (dotted lines).
+[See every couple in this round]({link}).
+"""
 
 DISTRIBUTION_EXPLAINED = """
 Every bar is a share of all the judges' marks in this round: for each finalist, how far each judge's mark was
@@ -536,8 +544,12 @@ def readable(df):
     return df.rename(columns=lambda c: HEADERS.get(c, c.replace("_", " ").title()))
 
 
-def show_table(df):
-    st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=STAT_COLUMNS)
+def show_table(df, select_key=None):
+    """Show a table with readable headers. With select_key, one row can be selected; returns the selection."""
+    if select_key is None:
+        return st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=STAT_COLUMNS)
+    return st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=STAT_COLUMNS,
+                        on_select="rerun", selection_mode="single-row", key=select_key)
 
 
 # Parts of the FullCode a round table can be filtered by: (column, label)
@@ -560,10 +572,31 @@ def round_table(rows, scoring, columns):
         if picked:
             keep &= parts[column].isin(picked)
     table = rows.loc[keep, columns]
-    st.caption(f"{len(table)} of {len(rows)} rounds")
-    show_table(table)
+    selectable = scoring in ("RP", "RW")
+    st.caption(f"{len(table)} of {len(rows)} rounds" +
+               ("  ·  Select a row to chart how far each judge was from that result." if selectable else ""))
+    event = show_table(table, select_key=f"table_{scoring}" if selectable else None)
     st.download_button(f"Download these {scoring} rounds as CSV", readable(table).to_csv(index=False).encode("utf-8"),
                        file_name=f"dancer_rounds_{scoring}.csv", mime="text/csv", key=f"csv_{scoring}")
+    picked = event.selection.rows if selectable and event is not None else []
+    if picked and picked[0] < len(table):
+        couple_chart(rows.loc[table.index[picked[0]]], scoring)
+
+
+def couple_chart(row, scoring):
+    """The distribution chart for one dancer's result in one RP or RW round."""
+    title = f"**{row['name']} · {row.event} {row.year} · {row['round']} · Place {row.placement}**"
+    marks = query("SELECT distance FROM `{ds}.judge_marks` WHERE full_code = @code AND placement = @place",
+                  code=row.full_code, place=int(row.placement)) if pd.notna(row.placement) else pd.DataFrame()
+    stats = row[["min", "q1", "median", "mean", "q3", "max", "sd"]].astype(float).fillna({"sd": 0.0})
+    if marks.empty or stats.isna().any():
+        st.info("There are no judge marks for this result, so it can't be charted.")
+        return
+    with st.container(border=True):
+        st.markdown(title)
+        st.altair_chart(distance_chart(marks.distance, stats, scoring), width="stretch")
+        st.markdown(COUPLE_EXPLAINED.format(unit="places" if scoring == "RP" else "points",
+                                            judges=len(marks), link=round_link(row.full_code)))
 
 
 YN_EXPLAINED = """
@@ -669,11 +702,11 @@ def dancer_stats():
     rows = query(f"""
         SELECT r.dancer_key, r.dancer, r.year, e.name AS event, r.full_code, r.comp_type, d.code AS division,
                r.role, ro.name AS round, r.round_id, r.scoring, r.dancer_role, r.partner, r.placement,
-               r.advanced, r.num_judges, r.yes_votes, r.size, s.mean, s.min, s.q1, s.q3, s.max
+               r.advanced, r.num_judges, r.yes_votes, r.size, s.mean, s.min, s.q1, s.q3, s.max, s.median, s.sd
         FROM `{{ds}}.dancer_rounds` r {NAMES}
         -- How far the judges were from this finalist's result (one row per finalist; ties averaged)
         LEFT JOIN (SELECT full_code, placement, AVG(mean) AS mean, AVG(min) AS min, AVG(q1) AS q1,
-                          AVG(q3) AS q3, AVG(max) AS max
+                          AVG(q3) AS q3, AVG(max) AS max, AVG(median) AS median, AVG(sd) AS sd
                    FROM `{{ds}}.dancer_rp` GROUP BY full_code, placement) s
                ON s.full_code = r.full_code AND s.placement = r.placement
         WHERE r.dancer_key IN UNNEST(@keys)
