@@ -931,7 +931,7 @@ def compare_rows(source, scoring, people):
         rows = query(f"""
             SELECT r.full_code, r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
                    r.round_id, r.num_judges, r.size, r.mean, r.median, r.min, r.q1, r.q3, r.max
-            FROM `{{ds}}.round_rp` r {NAMES} WHERE r.scoring = @scoring {order}
+            FROM `{{ds}}.{t("round_rp")}` r {NAMES} WHERE r.scoring = @scoring {order}
         """, scoring=scoring)
     elif source == "Judges":
         stats = ("r.correct, r.total, r.percent_correct" if scoring == "YN"
@@ -939,7 +939,7 @@ def compare_rows(source, scoring, people):
         rows = query(f"""
             SELECT j.name AS judge, CAST(r.judge_id AS STRING) AS judge_id, r.full_code, r.year, e.name AS event,
                    r.comp_type, d.code AS division, r.role, ro.name AS round, r.round_id, r.size, {stats}
-            FROM `{{ds}}.{'judge_yn' if scoring == 'YN' else 'judge_rp'}` r {NAMES}
+            FROM `{{ds}}.{'judge_yn' if scoring == 'YN' else t('judge_rp')}` r {NAMES}
             JOIN `{{ds}}.judges` j USING (judge_id)
             WHERE CAST(r.judge_id AS STRING) IN UNNEST(@people) {'' if scoring == 'YN' else 'AND r.scoring = @scoring'}
             {order}
@@ -950,7 +950,7 @@ def compare_rows(source, scoring, people):
                    r.role, ro.name AS round, r.round_id, r.scoring, r.dancer_role, r.partner, r.placement,
                    r.advanced, r.num_judges, r.yes_votes, r.size, r.entry_no,
                    r.mean, r.min, r.q1, r.q3, r.max, r.median
-            FROM `{{ds}}.dancer_rounds` r {NAMES}
+            FROM `{{ds}}.{t("dancer_rounds")}` r {NAMES}
             WHERE r.dancer_key IN UNNEST(@people) AND r.scoring = @scoring {order}
         """, people=people, scoring=scoring)
         names = {key: label.rsplit("  (", 1)[0] for label, key in compare_people("Dancers").items()}
@@ -984,7 +984,8 @@ def compare_dataset(side, source, scoring):
         parts = [(c if c != "dancer_role" or source == "Dancers" else "role", label) for c, label in CODE_PARTS]
         table = rows[code_filters(rows, parts, f"cmp_{side}_{source}_{scoring}")]
         st.caption(f"{len(table)} of {len(rows)} rounds")
-        show_table(table[COMPARE_COLUMNS[source, "YN" if scoring == "YN" else "RP"]], as_percent=False)
+        show_table(table[COMPARE_COLUMNS[source, "YN" if scoring == "YN" else "RP"]],
+                   as_percent=percent() and scoring != "YN")
         return name, table
 
 
@@ -1013,7 +1014,7 @@ def judge_distances(rows):
         return None
     try:
         return query(f"""
-            SELECT m.distance FROM `{{ds}}.judge_marks` m JOIN `{{ds}}.dancer_rp` d USING (full_code, entry_no) {join}
+            SELECT m.distance FROM `{{ds}}.{t("judge_marks")}` m JOIN `{{ds}}.dancer_rp` d USING (full_code, entry_no) {join}
             WHERE m.full_code IN UNNEST(@codes) AND CONCAT(CAST({judge} AS STRING), '#', m.full_code) IN UNNEST(@pairs)
               AND d.placement IS NOT NULL AND m.distance IS NOT NULL
         """, codes=codes, pairs=pairs).distance
@@ -1026,8 +1027,8 @@ def compare_distances(source, rows):
     if source == "Judges":
         return judge_distances(rows)
     if source == "Rounds":
-        return query("""
-            SELECT m.distance FROM `{ds}.judge_marks` m JOIN `{ds}.dancer_rp` d USING (full_code, entry_no)
+        return query(f"""
+            SELECT m.distance FROM `{{ds}}.{t("judge_marks")}` m JOIN `{{ds}}.dancer_rp` d USING (full_code, entry_no)
             WHERE m.full_code IN UNNEST(@codes) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
         """, codes=tuple(sorted(set(rows.full_code)))).distance
     # Dancers: the marks for each of their placed entries (a couple in the dataset twice counts once)
@@ -1035,8 +1036,8 @@ def compare_distances(source, rows):
     if placed.empty:
         return pd.Series(dtype=float)
     entries = tuple(sorted(set(placed.full_code + "#" + placed.entry_no.astype(int).astype(str))))
-    return query("""
-        SELECT distance FROM `{ds}.judge_marks`
+    return query(f"""
+        SELECT distance FROM `{{ds}}.{t("judge_marks")}`
         WHERE CONCAT(full_code, '#', CAST(entry_no AS STRING)) IN UNNEST(@entries) AND distance IS NOT NULL
     """, entries=entries).distance
 
@@ -1050,7 +1051,8 @@ def summary(values):
 
 def compare_measure(source, scoring, datasets):
     """What gets charted for each dataset: the values, and how to label and explain them."""
-    unit = "places" if scoring == "RP" else "points"
+    as_percent = percent() and scoring != "YN"
+    units = unit(scoring) if as_percent else ("places" if scoring == "RP" else "points")
     if scoring == "YN":
         if source == "Dancers":
             values = [100 * rows.yes_votes / rows.num_judges for _, rows in datasets]
@@ -1063,11 +1065,12 @@ def compare_measure(source, scoring, datasets):
     values = [compare_distances(source, rows) for _, rows in datasets]
     if any(v is None for v in values):   # judges' marks can't be told apart: chart each round's average
         values = [rows["mean"] for _, rows in datasets]
-        return dict(values=values, kind="avg", x_max=None, x_title=f"Judge's Average Distance per Round ({unit})",
+        return dict(values=values, kind="avg", x_max=None, x_title=f"Judge's Average Distance per Round ({units})",
                     count="Rounds", value="Avg Distance", y_title="Share of Rounds (%)",
-                    text=COMPARE_JUDGE_AVERAGES.format(unit=unit))
-    return dict(values=values, kind=scoring, x_max=None, x_title=f"Distance from Result ({unit})", count="Marks",
-                value="Distance", y_title="Share of Judges' Marks (%)", text=COMPARE_DISTANCES.format(unit=unit))
+                    text=COMPARE_JUDGE_AVERAGES.format(unit=units), percent=as_percent)
+    return dict(values=values, kind="pct" if as_percent else scoring, x_max=None,
+                x_title=f"Distance from Result ({units})", count="Marks", value="Distance",
+                y_title="Share of Judges' Marks (%)", text=COMPARE_DISTANCES.format(unit=units), percent=as_percent)
 
 
 COMPARE_DISTANCES = """
@@ -1146,9 +1149,9 @@ def compare_table(source, scoring, datasets, measure):
     numbers = table.columns.drop("Dataset")
     difference = table[numbers].iloc[1] - table[numbers].iloc[0]
     table.loc[len(table)] = {"Dataset": f"{table.Dataset[1]} − {table.Dataset[0]}", **difference.to_dict()}
-    percent = {"Callback %", "Overall Accuracy"} | ({"Mean", "Median", "Min", "Q1", "Q3", "Max", "IQR"}
-                                                    if scoring == "YN" else set())
-    config = {c: st.column_config.NumberColumn(format="%.1f%%" if c in percent else
+    percents = {"Callback %", "Overall Accuracy"} | ({"Mean", "Median", "Min", "Q1", "Q3", "Max", "IQR"}
+                                                     if scoring == "YN" or measure.get("percent") else set())
+    config = {c: st.column_config.NumberColumn(format="%.1f%%" if c in percents else
                                                "%d" if c in ("Rounds", "Marks", "Finals", "Wins") else "%.2f")
               for c in numbers}
     st.dataframe(table, hide_index=True, width="stretch", column_config=config)
@@ -1190,7 +1193,8 @@ def compare_results(source, scoring, datasets):
             st.markdown(f'<span style="color:{dot}">●</span> **{escape(name)}**', unsafe_allow_html=True)
             st.altair_chart(distance_chart(v, s, kind, x_max=x_max, y_max=y_max, x_title=measure["x_title"],
                                            y_title=measure["y_title"], count_title=measure["count"],
-                                           value_title=measure["value"]), width="stretch")
+                                           value_title=measure["value"], as_percent=measure.get("percent", False)),
+                            width="stretch")
             st.caption(f"{len(v):,} {measure['count'].lower()}")
     st.markdown("**Both Datasets**")
     st.caption("The curves from the two charts above on one chart. The dashed lines are each dataset's mean.")
@@ -1213,7 +1217,8 @@ def compare_page():
 
     ready = all(rows is not None and len(rows) for _, rows in datasets)
     person = PERSON_COLUMN.get(source)
-    signature = (source, scoring) + tuple(
+    as_percent = percent() and scoring != "YN"
+    signature = (source, scoring, as_percent) + tuple(
         (name, tuple(rows.full_code), tuple(rows[person]) if person else ()) if rows is not None else (name,)
         for name, rows in datasets)
     if st.button("Compare", type="primary", disabled=not ready,
@@ -1223,6 +1228,11 @@ def compare_page():
     result = st.session_state.get("cmp_result")
     if not result or (result["source"], result["scoring"]) != (source, scoring):
         return
+    old = result["signature"]
+    if ready and old[2] != as_percent and old[3:] == signature[3:]:
+        # Only the percent switch changed: redo the comparison with the same datasets in the new units
+        result = st.session_state["cmp_result"] = {"signature": signature, "source": source, "scoring": scoring,
+                                                   "datasets": [(name, rows.copy()) for name, rows in datasets]}
     st.divider()
     if result["signature"] != signature:
         st.info("The datasets have changed since these charts were made. Press Compare to update them.")
