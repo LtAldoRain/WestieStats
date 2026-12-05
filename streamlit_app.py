@@ -59,6 +59,32 @@ NAMES = """
 """
 
 
+# RP/RW distances can be shown as a percent of the round (sidebar switch). The _pct views hold the same
+# columns with every distance divided by the round's scale, times 100: the number of entries for RP,
+# the highest minus the lowest score any judge gave for RW.
+PCT_KEY = "percent_stats"
+
+
+def percent():
+    return bool(st.session_state.get(PCT_KEY))
+
+
+def t(name):
+    """The table to read RP/RW distances from: dancer_rp, or dancer_rp_pct when showing percents."""
+    return f"{name}_pct" if percent() else name
+
+
+def unit(scoring):
+    if percent():
+        return "% of the entries" if scoring == "RP" else "% of the round's score range"
+    return "places" if scoring == "RP" else "points"
+
+
+def num(value):
+    """A distance as text: 1.23, or 10.3% when showing percents."""
+    return f"{value:.1f}%" if percent() else f"{value:.2f}"
+
+
 def round_label(df):
     """JJ NO L PRELIM -> a readable label for tables."""
     role = df["role"].fillna("")
@@ -110,13 +136,13 @@ def overview():
     by_year = query("""
         SELECT year, COUNT(DISTINCT event_id) AS events, COUNT(*) AS finals,
                ROUND(AVG(mean), 2) AS avg_distance
-        FROM `{ds}.round_rp` WHERE scoring = 'RP' GROUP BY year ORDER BY year
-    """)
+        FROM `{ds}.%s` WHERE scoring = 'RP' GROUP BY year ORDER BY year
+    """ % t("round_rp"))
     left, right = st.columns(2)
     chart = readable(by_year.assign(year=by_year.year.astype(str)))
     left.subheader("Events per Year")
     left.bar_chart(chart, x="Year", y="Events")
-    right.subheader("Average Judge Distance from Final Placement")
+    right.subheader("Average Judge Distance from Final Placement" + (" (% of Entries)" if percent() else ""))
     right.caption("Lower means the judges agreed more with the final results.")
     right.line_chart(chart, x="Year", y="Avg Distance")
 
@@ -147,7 +173,7 @@ def judge_profile():
     finals = query(f"""
         SELECT r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
                r.scoring, r.mean, r.size, r.full_code
-        FROM `{{ds}}.judge_rp` r {NAMES}
+        FROM `{{ds}}.{t("judge_rp")}` r {NAMES}
         WHERE r.judge_id = @judge ORDER BY r.year DESC, event
     """, judge=judge_id)
     callbacks = query(f"""
@@ -156,9 +182,9 @@ def judge_profile():
         FROM `{{ds}}.judge_yn` r {NAMES}
         WHERE r.judge_id = @judge ORDER BY r.year DESC, event
     """, judge=judge_id)
-    overall = query("""
-        SELECT (SELECT AVG(mean) FROM `{ds}.judge_rp` WHERE scoring = 'RP') AS rp,
-               (SELECT 100 * SUM(correct) / SUM(total) FROM `{ds}.judge_yn`) AS yn
+    overall = query(f"""
+        SELECT (SELECT AVG(mean) FROM `{{ds}}.{t("judge_rp")}` WHERE scoring = 'RP') AS rp,
+               (SELECT 100 * SUM(correct) / SUM(total) FROM `{{ds}}.judge_yn`) AS yn
     """).iloc[0]
 
     rp = finals[finals.scoring == "RP"]
@@ -166,9 +192,11 @@ def judge_profile():
     cols[0].metric("Events Judged", pd.concat([finals, callbacks])[["event", "year"]].drop_duplicates().shape[0])
     cols[1].metric("Rounds Judged", len(finals) + len(callbacks))
     if not rp.empty:
-        cols[2].metric("Avg Distance from Final", f"{rp['mean'].mean():.2f}",
-                       f"{rp['mean'].mean() - overall.rp:+.2f} vs all judges", delta_color="inverse",
-                       help="Average gap between this judge's placement and the final placement. Lower is closer.")
+        gap = rp['mean'].mean() - overall.rp
+        cols[2].metric("Avg Distance from Final", num(rp['mean'].mean()),
+                       f"{'+' if gap >= 0 else '-'}{num(abs(gap))} vs all judges", delta_color="inverse",
+                       help=f"Average gap between this judge's placement and the final placement, in {unit('RP')}. "
+                            "Lower is closer.")
     if callbacks.total.sum():
         pct = 100 * callbacks.correct.sum() / callbacks.total.sum()
         cols[3].metric("Callback Accuracy", f"{pct:.1f}%", f"{pct - overall.yn:+.1f} vs all judges",
@@ -208,7 +236,7 @@ def event_results():
     finals = query(f"""
         SELECT r.full_code, r.comp_type, d.code AS division, r.role, ro.name AS round, r.scoring,
                r.mean, r.median, r.max, r.num_judges, r.size, r.tier
-        FROM `{{ds}}.round_rp` r {NAMES}
+        FROM `{{ds}}.{t("round_rp")}` r {NAMES}
         WHERE r.event_id = @event AND r.year = @year ORDER BY r.comp_type, division
     """, event=event_id, year=int(year))
     callbacks = query(f"""
@@ -227,7 +255,7 @@ def event_results():
     codes = finals.full_code.tolist() + callbacks.full_code.tolist()
     code = st.selectbox("Judges in One Round", codes, index=None, placeholder="Pick a round…")
     if code:
-        table, value = ("judge_yn", "percent_correct") if code.endswith("-YN") else ("judge_rp", "mean")
+        table, value = ("judge_yn", "percent_correct") if code.endswith("-YN") else (t("judge_rp"), "mean")
         judges = query(f"""
             SELECT j.name AS judge, r.{value}, r.size FROM `{{ds}}.{table}` r
             JOIN `{{ds}}.judges` j USING (judge_id) WHERE r.full_code = @code ORDER BY r.{value}
@@ -257,7 +285,7 @@ def judge_pairs():
         b = int(judges.loc[judges.name == second, "judge_id"].iloc[0])
         rows = query(f"""
             SELECT p.year, e.name AS event, p.full_code, p.size, p.mean, p.median, p.max
-            FROM `{{ds}}.judge_pairs` p LEFT JOIN `{{ds}}.events` e USING (event_id)
+            FROM `{{ds}}.{t("judge_pairs")}` p LEFT JOIN `{{ds}}.events` e USING (event_id)
             WHERE p.judge_1_id = LEAST(@a, @b) AND p.judge_2_id = GREATEST(@a, @b)
             ORDER BY p.year DESC
         """, a=a, b=b)
@@ -265,15 +293,15 @@ def judge_pairs():
             st.warning("These two haven't judged a final together.")
             return
         st.metric("Finals Together", len(rows))
-        st.metric("Average Distance", f"{rows['mean'].mean():.2f}")
+        st.metric("Average Distance", num(rows['mean'].mean()))
         show_table(rows)
         return
 
     minimum = st.slider("Minimum Finals Judged Together", 1, 20, 3)
-    similar = query("""
+    similar = query(f"""
         SELECT j.name AS judge, COUNT(*) AS finals, ROUND(AVG(p.mean), 2) AS avg_distance
-        FROM `{ds}.judge_pairs` p
-        JOIN `{ds}.judges` j ON j.judge_id = IF(p.judge_1_id = @a, p.judge_2_id, p.judge_1_id)
+        FROM `{{ds}}.{t("judge_pairs")}` p
+        JOIN `{{ds}}.judges` j ON j.judge_id = IF(p.judge_1_id = @a, p.judge_2_id, p.judge_1_id)
         WHERE @a IN (p.judge_1_id, p.judge_2_id) AND NOT STARTS_WITH(j.name, 'JUDGE ')
         GROUP BY judge HAVING finals >= @minimum ORDER BY avg_distance
     """, a=a, minimum=minimum)
@@ -404,56 +432,57 @@ def callback_round(code, scoring, round_id, dancers):
 
 
 def placement_round(code, scoring, round_id, dancers):
-    stats = query("SELECT * FROM `{ds}.round_rp` WHERE full_code = @code", code=code).iloc[0]
-    overall = query("SELECT AVG(mean) AS mean FROM `{ds}.round_rp` WHERE scoring = @s AND round_id = @r",
+    stats = query(f"SELECT * FROM `{{ds}}.{t('round_rp')}` WHERE full_code = @code", code=code).iloc[0]
+    overall = query(f"SELECT AVG(mean) AS mean FROM `{{ds}}.{t('round_rp')}` WHERE scoring = @s AND round_id = @r",
                     s=scoring, r=round_id).iloc[0]["mean"]
-    unit = "places" if scoring == "RP" else "points"
+    units = unit(scoring)
+    gap = stats["mean"] - overall
     cols = st.columns(6)
     cols[0].metric("Entries", int(stats["size"]))
     cols[1].metric("Judges", int(stats.num_judges))
-    cols[2].metric("Mean", f"{stats['mean']:.2f}", f"{stats['mean'] - overall:+.2f}", delta_color="inverse",
-                   help=f"Average distance, in {unit}, between each judge's mark and the result. Lower means more "
+    cols[2].metric("Mean", num(stats["mean"]), f"{'+' if gap >= 0 else '-'}{num(abs(gap))}", delta_color="inverse",
+                   help=f"Average distance, in {units}, between each judge's mark and the result. Lower means more "
                         f"agreement. The change is against the average of every {scoring} round of this type "
-                        f"({overall:.2f}).")
-    cols[3].metric("Median", f"{stats['median']:.2f}")
-    cols[4].metric("IQR", f"{stats.q3 - stats.q1:.2f}", help=f"Q3 ({stats.q3:.2f}) minus Q1 ({stats.q1:.2f}).")
+                        f"({num(overall)}).")
+    cols[3].metric("Median", num(stats["median"]))
+    cols[4].metric("IQR", num(stats.q3 - stats.q1), help=f"Q3 ({num(stats.q3)}) minus Q1 ({num(stats.q1)}).")
     cols[5].metric("Tier", "–" if pd.isna(stats.tier) else int(stats.tier))
 
-    marks = query("""
-        SELECT m.distance FROM `{ds}.judge_marks` m JOIN `{ds}.dancer_rp` d USING (full_code, entry_no)
+    marks = query(f"""
+        SELECT m.distance FROM `{{ds}}.{t("judge_marks")}` m JOIN `{{ds}}.dancer_rp` d USING (full_code, entry_no)
         WHERE m.full_code = @code AND d.placement IS NOT NULL AND m.distance IS NOT NULL
     """, code=code)
     if len(marks):
         st.markdown("**Distribution of Judge Distances**")
-        st.altair_chart(distance_chart(marks.distance, stats, scoring), width="stretch")
-        explain(DISTRIBUTION_EXPLAINED.format(unit=unit))
+        st.altair_chart(distance_chart(marks.distance, stats, scoring, as_percent=percent()), width="stretch")
+        explain(DISTRIBUTION_EXPLAINED.format(unit=units))
 
-    judges = query("""
+    judges = query(f"""
         SELECT j.name AS judge, r.mean, r.median, r.q1, r.q3, r.q3 - r.q1 AS iqr, r.min, r.max
-        FROM `{ds}.judge_rp` r JOIN `{ds}.judges` j USING (judge_id)
+        FROM `{{ds}}.{t("judge_rp")}` r JOIN `{{ds}}.judges` j USING (judge_id)
         WHERE r.full_code = @code ORDER BY r.mean
     """, code=code)
     # One row per finalist entry: "Leader & Follower", or "Am & Pro" in pro-am divisions
-    results = query("""
+    results = query(f"""
         SELECT placement, entry_no, ARRAY_TO_STRING(ARRAY(SELECT n FROM UNNEST([dancer1, dancer2]) n WHERE n IS NOT NULL), ' & ')
                  AS dancers, mean, min, q1, q3, max
-        FROM `{ds}.dancer_rp` WHERE full_code = @code ORDER BY placement IS NULL, placement, entry_no
+        FROM `{{ds}}.{t("dancer_rp")}` WHERE full_code = @code ORDER BY placement IS NULL, placement, entry_no
     """, code=code)
     results["iqr"] = results.q3 - results.q1
     results["dancers"] = results.dancers.replace("", None).fillna("(names not available)")
 
     st.markdown("**Results**")
-    st.caption(f"Mean, Min, Q1, Q3, Max and IQR: how far the judges' marks were from each result, in {unit}.")
+    st.caption(f"Mean, Min, Q1, Q3, Max and IQR: how far the judges' marks were from each result, in {units}.")
     show_table(results[["placement", "dancers", "mean", "min", "q1", "q3", "max", "iqr"]])
     st.markdown("**Judges**")
-    st.caption(f"How far each judge's marks were from the results, in {unit}. Lower means closer to the final result.")
+    st.caption(f"How far each judge's marks were from the results, in {units}. Lower means closer to the final result.")
     show_table(judges)
     if len(judges):
         st.bar_chart(readable(judges), x="Judge", y="Mean", horizontal=True)
 
-    pairs = query("""
-        SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM `{ds}.judge_pairs` p
-        JOIN `{ds}.judges` a ON a.judge_id = p.judge_1_id JOIN `{ds}.judges` b ON b.judge_id = p.judge_2_id
+    pairs = query(f"""
+        SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM `{{ds}}.{t("judge_pairs")}` p
+        JOIN `{{ds}}.judges` a ON a.judge_id = p.judge_1_id JOIN `{{ds}}.judges` b ON b.judge_id = p.judge_2_id
         WHERE p.full_code = @code ORDER BY p.mean
     """, code=code)
     if len(pairs):
@@ -480,13 +509,15 @@ def chart_colors():
     return CHART_COLORS.get(theme or "dark", CHART_COLORS["dark"])
 
 
-def distribution(d, scoring, top_value):
+def distribution(d, scoring, top_value, whole=None):
     """Bars and a smoothed curve of the values in d, as shares (%) of all of them.
 
-    RP distances are whole places, so there is one bar per place; anything else is binned.
+    RP distances are whole places, so there is one bar per place; anything else (RW points, or
+    percents) is binned. whole overrides that: False bins RP distances shown as percents.
     """
     n = len(d)
-    if scoring == "RP":   # whole places: one bar per distance
+    whole = scoring == "RP" if whole is None else whole
+    if whole:             # whole places: one bar per distance
         counts = d.round().value_counts().sort_index()
         bars = pd.DataFrame({"start": counts.index - 0.4, "end": counts.index + 0.4, "count": counts.values,
                              "label": counts.index.map(lambda v: f"{v:g}")})
@@ -500,7 +531,7 @@ def distribution(d, scoring, top_value):
     bars["percent"] = 100 * bars["count"] / n
     bars["zero"] = 0.0
 
-    if scoring == "RP":
+    if whole:
         # Whole places: a smooth line through the top of every bar (0 where no judge landed)
         steps = np.arange(0, int(round(top_value)) + 1)
         shares = (d.round().value_counts() / n * 100).reindex(steps, fill_value=0)
@@ -517,15 +548,17 @@ def distribution(d, scoring, top_value):
 
 
 def distance_chart(distances, stats, scoring, x_max=None, y_max=None, x_title=None, y_title=None,
-                   count_title="Marks", value_title="Distance"):
+                   count_title="Marks", value_title="Distance", as_percent=False):
     """Histogram and smoothed curve of every judge's distance from the result, with the stats marked.
 
     x_max and y_max fix the axes (so two charts can be compared); the titles relabel it for other values.
+    as_percent: the distances are percents of the round (from the _pct views).
     """
     colors = chart_colors()
     d = distances.dropna().astype(float)
     top_value = x_max or max(float(d.max()), float(stats["max"]), 1.0)
-    bars, curve = distribution(d, scoring, top_value)
+    whole = scoring == "RP" and not as_percent
+    bars, curve = distribution(d, scoring, top_value, whole)
     y_top = y_max or max(bars.percent.max(), curve.percent.max()) * 1.35
 
     # Stat markers. Stats with the same value share one label, and labels step down so they don't overlap.
@@ -534,14 +567,16 @@ def distance_chart(distances, stats, scoring, x_max=None, y_max=None, x_title=No
     groups = {}
     for name, value in markers:
         groups.setdefault(round(float(value), 2), []).append(name)
-    rules = pd.DataFrame([{"value": v, "stat": " · ".join(names), "text": f"{' · '.join(names)} {v:g}"}
+    rules = pd.DataFrame([{"value": v, "stat": " · ".join(names),
+                           "text": f"{' · '.join(names)} {f'{v:.1f}%' if as_percent else f'{v:g}'}"}
                           for v, names in sorted(groups.items())])
     rules["y"] = [y_top * (0.97 - 0.09 * (i % 3)) for i in range(len(rules))]
     rules["dash"] = rules.stat.str.contains("Mean")
 
-    x = alt.X("distance:Q", title=x_title or f"Distance from Result ({'places' if scoring == 'RP' else 'points'})",
-              scale=alt.Scale(domain=[-0.5, top_value + 0.5] if scoring == "RP" else [0, top_value * 1.05], nice=False),
-              axis=alt.Axis(values=list(range(int(top_value) + 1)), format="d") if scoring == "RP" else alt.Axis())
+    units = unit(scoring) if as_percent else ("places" if scoring == "RP" else "points")
+    x = alt.X("distance:Q", title=x_title or f"Distance from Result ({units})",
+              scale=alt.Scale(domain=[-0.5, top_value + 0.5] if whole else [0, top_value * 1.05], nice=False),
+              axis=alt.Axis(values=list(range(int(top_value) + 1)), format="d") if whole else alt.Axis())
     y_scale = alt.Scale(domain=[0, y_top], nice=False)
     y_axis = alt.Axis(title=y_title or "Share of Judges' Marks (%)")
     iqr = alt.Chart(pd.DataFrame({"start": [stats.q1], "end": [stats.q3]})).mark_rect(
@@ -612,11 +647,30 @@ def readable(df):
     return df.rename(columns=lambda c: HEADERS.get(c, c.replace("_", " ").title()))
 
 
-def show_table(df, select_key=None):
-    """Show a table with readable headers. With select_key, one row can be selected; returns the selection."""
+DISTANCE_COLUMNS = ("Avg Distance", "Mean", "Median", "Min", "Max", "Q1", "Q3", "IQR", "Sd")
+
+
+def stat_columns(as_percent):
+    """Column formats. With as_percent, every distance column reads 10.3%."""
+    if not as_percent:
+        return STAT_COLUMNS
+    columns = dict(STAT_COLUMNS)
+    for name in DISTANCE_COLUMNS:
+        help_text = getattr(STAT_COLUMNS.get(name), "get", lambda *_: None)("help")
+        columns[name] = st.column_config.NumberColumn(format="%.1f%%", help=help_text)
+    return columns
+
+
+def show_table(df, select_key=None, as_percent=None):
+    """Show a table with readable headers. With select_key, one row can be selected; returns the selection.
+
+    as_percent: format the distance columns as percents. Defaults to the sidebar switch; pass False for
+    distances read from the plain tables (the Compare page).
+    """
+    columns = stat_columns(percent() if as_percent is None else as_percent)
     if select_key is None:
-        return st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=STAT_COLUMNS)
-    return st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=STAT_COLUMNS,
+        return st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=columns)
+    return st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=columns,
                         on_select="rerun", selection_mode="single-row", key=select_key)
 
 
@@ -658,8 +712,8 @@ def round_table(rows, scoring, columns):
 def couple_chart(row, scoring):
     """The distribution chart for one dancer's result in one RP or RW round."""
     title = f"**{row['name']} · {row.event} {row.year} · {row['round']} · Place {row.placement}**"
-    marks = query("""
-        SELECT distance FROM `{ds}.judge_marks`
+    marks = query(f"""
+        SELECT distance FROM `{{ds}}.{t("judge_marks")}`
         WHERE full_code = @code AND entry_no = @entry AND distance IS NOT NULL
     """, code=row.full_code, entry=int(row.entry_no)) if pd.notna(row.entry_no) and pd.notna(row.placement) else pd.DataFrame()
     stats = row[["min", "q1", "mean", "q3", "max"]].astype(float)
@@ -668,8 +722,8 @@ def couple_chart(row, scoring):
         return
     with st.container(border=True):
         st.markdown(title)
-        st.altair_chart(distance_chart(marks.distance, stats, scoring), width="stretch")
-        st.markdown(COUPLE_EXPLAINED.format(unit="places" if scoring == "RP" else "points",
+        st.altair_chart(distance_chart(marks.distance, stats, scoring, as_percent=percent()), width="stretch")
+        st.markdown(COUPLE_EXPLAINED.format(unit=unit(scoring),
                                             judges=len(marks), link=round_link(row.full_code)))
 
 
@@ -746,7 +800,7 @@ def placement_section(rows, title, explanation):
                    help="Average place in finals. Lower is better.")
     if others:
         st.caption(f"Also {others} non-final rounds scored this way (placed but not counted as wins).")
-    explain(PLACEMENT_EXPLAINED.format(unit="places" if rows.scoring.iloc[0] == "RP" else "points"))
+    explain(PLACEMENT_EXPLAINED.format(unit=unit(rows.scoring.iloc[0])))
     if len(finals):
         table = finals.groupby("name").agg(
             finals=("full_code", "size"), wins=("placement", lambda s: int((s == 1).sum())),
@@ -780,7 +834,7 @@ def dancer_stats():
                r.advanced, r.num_judges, r.yes_votes, r.size, r.entry_no,
                -- How far the judges were from this finalist's result (RP/RW rounds)
                r.mean, r.min, r.q1, r.q3, r.max, r.median, r.sd
-        FROM `{{ds}}.dancer_rounds` r {NAMES}
+        FROM `{{ds}}.{t("dancer_rounds")}` r {NAMES}
         WHERE r.dancer_key IN UNNEST(@keys)
         ORDER BY r.year DESC, event, r.full_code
     """, keys=keys)
@@ -930,7 +984,7 @@ def compare_dataset(side, source, scoring):
         parts = [(c if c != "dancer_role" or source == "Dancers" else "role", label) for c, label in CODE_PARTS]
         table = rows[code_filters(rows, parts, f"cmp_{side}_{source}_{scoring}")]
         st.caption(f"{len(table)} of {len(rows)} rounds")
-        show_table(table[COMPARE_COLUMNS[source, "YN" if scoring == "YN" else "RP"]])
+        show_table(table[COMPARE_COLUMNS[source, "YN" if scoring == "YN" else "RP"]], as_percent=False)
         return name, table
 
 
@@ -1186,5 +1240,9 @@ page = st.sidebar.radio("Page", names, index=names.index(linked) if linked else 
 if page != linked:
     st.query_params.clear()
     st.query_params["page"] = page
+st.sidebar.toggle("RP/RW stats as % of the round", key=PCT_KEY,
+                  help="Show every judge distance in RP and RW rounds as a percent: for RP, of the number of "
+                       "entries (1.2 places among 12 entries is 10%); for RW, of the range between the highest and "
+                       "lowest score any judge gave in the round.")
 st.sidebar.caption("Data: event-results-prod · wcs_results")
 PAGES[page]()
