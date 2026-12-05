@@ -1,6 +1,6 @@
 # Westie Stats
 
-West Coast Swing judging results: judge profiles, event results, judge pairs and dancer stats,
+West Coast Swing judging results: judge profiles, event results, judge pairs, dancer stats and side-by-side dataset comparisons,
 read from the `event-results-prod.wcs_results` BigQuery dataset. The data is collected and
 uploaded by the WCS_Data_Scraping pipeline.
 
