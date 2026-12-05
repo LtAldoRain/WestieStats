@@ -5,6 +5,7 @@ Local:   streamlit run streamlit_app.py
 Hosted:  Streamlit Community Cloud. Paste the service account key into the app's
          Settings -> Secrets as a [gcp_service_account] table (see .streamlit/secrets.toml.example).
 """
+from html import escape
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -461,10 +462,12 @@ def placement_round(code, scoring, round_id, dancers):
         show_table(pairs)
 
 
-# Chart colors per theme: bars, curve, stat markers and label text
+# Chart colors per theme: bars, curve, stat markers, label text, and datasets A and B on the Compare page
 CHART_COLORS = {
-    "light": {"bar": "#9dc8f7", "curve": "#1b64be", "marker": "#666666", "text": "#191919"},
-    "dark": {"bar": "#2370cd", "curve": "#84b9f3", "marker": "#9c9c9c", "text": "#efefef"},
+    "light": {"bar": "#9dc8f7", "curve": "#1b64be", "marker": "#666666", "text": "#191919",
+              "a": "#257de0", "b": "#f47230"},
+    "dark": {"bar": "#2370cd", "curve": "#84b9f3", "marker": "#9c9c9c", "text": "#efefef",
+             "a": "#338ced", "b": "#e76624"},
 }
 
 
@@ -477,22 +480,23 @@ def chart_colors():
     return CHART_COLORS.get(theme or "dark", CHART_COLORS["dark"])
 
 
-def distance_chart(distances, stats, scoring):
-    """Histogram and smoothed curve of every judge's distance from the result, with the stats marked."""
-    colors = chart_colors()
-    d = distances.dropna().astype(float)
-    n, top_value = len(d), max(float(d.max()), float(stats["max"]), 1.0)
+def distribution(d, scoring, top_value):
+    """Bars and a smoothed curve of the values in d, as shares (%) of all of them.
+
+    RP distances are whole places, so there is one bar per place; anything else is binned.
+    """
+    n = len(d)
     if scoring == "RP":   # whole places: one bar per distance
         counts = d.round().value_counts().sort_index()
         bars = pd.DataFrame({"start": counts.index - 0.4, "end": counts.index + 0.4, "count": counts.values,
                              "label": counts.index.map(lambda v: f"{v:g}")})
         bin_width, bandwidth_floor = 1.0, 0.45
-    else:                 # averaged scores: equal-width bins
+    else:                 # averaged scores or percentages: equal-width bins
         edges = np.histogram_bin_edges(d, bins=min(20, max(5, int(np.sqrt(n)))))
         counts, edges = np.histogram(d, bins=edges)
         bars = pd.DataFrame({"start": edges[:-1], "end": edges[1:], "count": counts,
                              "label": [f"{a:.2f}–{b:.2f}" for a, b in zip(edges[:-1], edges[1:])]})
-        bin_width, bandwidth_floor = float(edges[1] - edges[0]), 0.05 * top_value
+        bin_width, bandwidth_floor = float(edges[1] - edges[0]) or 1.0, 0.05 * top_value
     bars["percent"] = 100 * bars["count"] / n
     bars["zero"] = 0.0
 
@@ -502,14 +506,27 @@ def distance_chart(distances, stats, scoring):
         shares = (d.round().value_counts() / n * 100).reindex(steps, fill_value=0)
         curve = pd.DataFrame({"distance": steps, "percent": shares.values})
     else:
-        # Averaged scores: a smoothed curve (Gaussian kernel) in the same units as the bars. Distances
-        # can't be negative, so the kernel is reflected at 0 to keep the curve from leaking below it.
+        # A smoothed curve (Gaussian kernel) in the same units as the bars. Values can't be
+        # negative, so the kernel is reflected at 0 to keep the curve from leaking below it.
         bandwidth = max(1.06 * d.std(ddof=1) * n ** -0.2 if n > 1 else 0, bandwidth_floor)
         xs = np.linspace(0, top_value * 1.05, 200)
         kernel = lambda centers: np.exp(-0.5 * ((xs[:, None] - centers[None, :]) / bandwidth) ** 2).sum(axis=1)
         density = (kernel(d.values) + kernel(-d.values)) / (n * bandwidth * np.sqrt(2 * np.pi)) * bin_width * 100
         curve = pd.DataFrame({"distance": xs, "percent": density})
-    y_top = max(bars.percent.max(), curve.percent.max()) * 1.35
+    return bars, curve
+
+
+def distance_chart(distances, stats, scoring, x_max=None, y_max=None, x_title=None, y_title=None,
+                   count_title="Marks", value_title="Distance"):
+    """Histogram and smoothed curve of every judge's distance from the result, with the stats marked.
+
+    x_max and y_max fix the axes (so two charts can be compared); the titles relabel it for other values.
+    """
+    colors = chart_colors()
+    d = distances.dropna().astype(float)
+    top_value = x_max or max(float(d.max()), float(stats["max"]), 1.0)
+    bars, curve = distribution(d, scoring, top_value)
+    y_top = y_max or max(bars.percent.max(), curve.percent.max()) * 1.35
 
     # Stat markers. Stats with the same value share one label, and labels step down so they don't overlap.
     markers = [("Min", stats["min"]), ("Q1", stats.q1), ("Mean", stats["mean"]), ("Q3", stats.q3),
@@ -522,17 +539,17 @@ def distance_chart(distances, stats, scoring):
     rules["y"] = [y_top * (0.97 - 0.09 * (i % 3)) for i in range(len(rules))]
     rules["dash"] = rules.stat.str.contains("Mean")
 
-    x = alt.X("distance:Q", title=f"Distance from Result ({'places' if scoring == 'RP' else 'points'})",
-              scale=alt.Scale(domain=[-0.5 if scoring == "RP" else 0, top_value * 1.05], nice=False),
+    x = alt.X("distance:Q", title=x_title or f"Distance from Result ({'places' if scoring == 'RP' else 'points'})",
+              scale=alt.Scale(domain=[-0.5, top_value + 0.5] if scoring == "RP" else [0, top_value * 1.05], nice=False),
               axis=alt.Axis(values=list(range(int(top_value) + 1)), format="d") if scoring == "RP" else alt.Axis())
     y_scale = alt.Scale(domain=[0, y_top], nice=False)
-    y_axis = alt.Axis(title="Share of Judges' Marks (%)")
+    y_axis = alt.Axis(title=y_title or "Share of Judges' Marks (%)")
     iqr = alt.Chart(pd.DataFrame({"start": [stats.q1], "end": [stats.q3]})).mark_rect(
         color=colors["marker"], opacity=0.15).encode(x="start:Q", x2="end:Q")
     hist = alt.Chart(bars).mark_bar(color=colors["bar"], cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
         x=alt.X("start:Q"), x2="end:Q",
         y=alt.Y("percent:Q", scale=y_scale, axis=y_axis), y2="zero:Q",
-        tooltip=[alt.Tooltip("label:N", title="Distance"), alt.Tooltip("count:Q", title="Marks"),
+        tooltip=[alt.Tooltip("label:N", title=value_title), alt.Tooltip("count:Q", title=count_title),
                  alt.Tooltip("percent:Q", title="Share (%)", format=".1f")])
     line = alt.Chart(curve).mark_line(color=colors["curve"], strokeWidth=2, interpolate="monotone").encode(
         x=x, y=alt.Y("percent:Q", scale=y_scale, axis=y_axis))
@@ -610,19 +627,23 @@ BLANK = "(none)"
 ROUND_COLUMNS = ["name", "year", "event", "full_code", "round", "dancer_role", "partner"]
 
 
+def code_filters(rows, parts, key):
+    """A row of multi-selects, one per part of the FullCode. Returns which rows match all of them."""
+    blanks = {column: rows[column].fillna(BLANK) for column in ("dancer_role", "role", "division") if column in rows}
+    values_of = rows.assign(**blanks)
+    keep = pd.Series(True, index=rows.index)
+    for box, (column, label) in zip(st.columns(len(parts)), parts):
+        values = sorted(values_of[column].dropna().unique().tolist(), reverse=column == "year")
+        picked = box.multiselect(label, values, key=f"{key}_{column}", placeholder="All")
+        if picked:
+            keep &= values_of[column].isin(picked)
+    return keep
+
+
 def round_table(rows, scoring, columns):
     """Every round of one scoring type, with multi-select filters on the parts of the FullCode."""
     st.markdown(f"**Every {scoring} Round**")
-    parts = rows.assign(dancer_role=rows.dancer_role.fillna(BLANK), division=rows.division.fillna(BLANK))
-    keep = pd.Series(True, index=rows.index)
-    filters = st.columns(len(CODE_PARTS))
-    for box, (column, label) in zip(filters, CODE_PARTS):
-        values = parts[column].dropna().unique().tolist()
-        values = sorted(values, reverse=column == "year")
-        picked = box.multiselect(label, values, key=f"filter_{scoring}_{column}", placeholder="All")
-        if picked:
-            keep &= parts[column].isin(picked)
-    table = rows.loc[keep, columns]
+    table = rows.loc[code_filters(rows, CODE_PARTS, f"filter_{scoring}"), columns]
     selectable = scoring in ("RP", "RW")
     st.caption(f"{len(table)} of {len(rows)} rounds" +
                ("  ·  Select a row to chart how far each judge was from that result." if selectable else ""))
@@ -805,8 +826,358 @@ def dancer_stats():
             show_table(together.sort_values(["year", "event"], ascending=[False, True]))
 
 
+# ---------------------------------------------------------------- compare two datasets
+
+COMPARE_PAGE = "Compare"
+SOURCES = ["Judges", "Rounds", "Dancers"]
+SCORINGS = {"RP": "Relative Placement (RP)", "RW": "Average Score (RW)", "YN": "Callbacks (YN)"}
+# Table columns for each source; RP and RW rounds share theirs
+COMPARE_COLUMNS = {
+    ("Rounds", "YN"): ["year", "event", "full_code", "round", "num_judges", "size", "correct", "total",
+                       "percent_correct"],
+    ("Rounds", "RP"): ["year", "event", "full_code", "round", "num_judges", "size", "mean", "median", "min", "q1",
+                       "q3", "max", "iqr"],
+    ("Judges", "YN"): ["judge", "year", "event", "full_code", "round", "size", "correct", "total", "percent_correct"],
+    ("Judges", "RP"): ["judge", "year", "event", "full_code", "round", "size", "mean", "median", "min", "q1", "q3",
+                       "max", "iqr"],
+    ("Dancers", "YN"): ROUND_COLUMNS + ["result", "num_judges", "yes_votes", "size"],
+    ("Dancers", "RP"): ROUND_COLUMNS + ["placement", "num_judges", "size", "mean", "min", "q1", "q3", "max", "iqr"],
+}
+# What identifies the person in a row, so a dataset's contents can be told apart
+PERSON_COLUMN = {"Judges": "judge_id", "Dancers": "dancer_key"}
+
+
+def compare_people(source):
+    """The judges or dancers a dataset can be built from: {label: id as text}."""
+    if source == "Judges":
+        judges = query("""
+            SELECT j.judge_id, j.name
+            FROM (SELECT judge_id FROM `{ds}.judge_rp` UNION DISTINCT SELECT judge_id FROM `{ds}.judge_yn`)
+            JOIN `{ds}.judges` j USING (judge_id)
+            WHERE NOT STARTS_WITH(j.name, 'JUDGE ') ORDER BY name
+        """)
+        return dict(zip(judges.name, judges.judge_id.astype(str)))
+    dancers = query("""
+        SELECT dancer_key, APPROX_TOP_COUNT(dancer, 1)[OFFSET(0)].value AS name, COUNT(*) AS rounds
+        FROM `{ds}.dancer_rounds` GROUP BY dancer_key ORDER BY name
+    """)
+    return dict(zip(dancers.name + "  (" + dancers.rounds.astype(str) + " rounds)", dancers.dancer_key))
+
+
+def compare_rows(source, scoring, people):
+    """Every round of one scoring type for a source: all rounds, or those of the given judges or dancers."""
+    order = "ORDER BY r.year DESC, event, r.full_code"
+    if source == "Rounds" and scoring == "YN":
+        rows = query(f"""
+            SELECT r.full_code, r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
+                   r.round_id, r.num_judges, r.size, r.correct, r.total, r.percent_correct
+            FROM `{{ds}}.round_yn` r {NAMES} {order}
+        """)
+    elif source == "Rounds":
+        rows = query(f"""
+            SELECT r.full_code, r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
+                   r.round_id, r.num_judges, r.size, r.mean, r.median, r.min, r.q1, r.q3, r.max
+            FROM `{{ds}}.round_rp` r {NAMES} WHERE r.scoring = @scoring {order}
+        """, scoring=scoring)
+    elif source == "Judges":
+        stats = ("r.correct, r.total, r.percent_correct" if scoring == "YN"
+                 else "r.mean, r.median, r.min, r.q1, r.q3, r.max")
+        rows = query(f"""
+            SELECT j.name AS judge, CAST(r.judge_id AS STRING) AS judge_id, r.full_code, r.year, e.name AS event,
+                   r.comp_type, d.code AS division, r.role, ro.name AS round, r.round_id, r.size, {stats}
+            FROM `{{ds}}.{'judge_yn' if scoring == 'YN' else 'judge_rp'}` r {NAMES}
+            JOIN `{{ds}}.judges` j USING (judge_id)
+            WHERE CAST(r.judge_id AS STRING) IN UNNEST(@people) {'' if scoring == 'YN' else 'AND r.scoring = @scoring'}
+            {order}
+        """, people=people, **({} if scoring == "YN" else {"scoring": scoring}))
+    else:
+        rows = query(f"""
+            SELECT r.dancer_key, r.dancer, r.year, e.name AS event, r.full_code, r.comp_type, d.code AS division,
+                   r.role, ro.name AS round, r.round_id, r.scoring, r.dancer_role, r.partner, r.placement,
+                   r.advanced, r.num_judges, r.yes_votes, r.size, r.entry_no,
+                   r.mean, r.min, r.q1, r.q3, r.max, r.median
+            FROM `{{ds}}.dancer_rounds` r {NAMES}
+            WHERE r.dancer_key IN UNNEST(@people) AND r.scoring = @scoring {order}
+        """, people=people, scoring=scoring)
+        names = {key: label.rsplit("  (", 1)[0] for label, key in compare_people("Dancers").items()}
+        rows["name"] = rows.dancer_key.map(names)
+        rows["result"] = rows.advanced.map({True: "Advanced", False: "Out"})
+    rows["round_name"] = rows["round"]
+    rows["round"] = round_label(rows)
+    if "q3" in rows:
+        rows["iqr"] = rows.q3 - rows.q1
+    return rows
+
+
+def compare_dataset(side, source, scoring):
+    """One dataset: its name, the judges or dancers in it, FullCode filters and its rounds.
+
+    Returns (name, rows); rows is None until the dataset can be built.
+    """
+    with st.container(border=True):
+        st.subheader(f"Dataset {side}")
+        name = st.text_input("Name", f"Dataset {side}", key=f"cmp_name_{side}",
+                             help="Shown on the charts and in the comparison table.").strip() or f"Dataset {side}"
+        people = ()
+        if source != "Rounds":
+            options = compare_people(source)
+            picked = st.multiselect(source, list(options), key=f"cmp_{side}_{source}_people", placeholder="Type names…")
+            if not picked:
+                st.info(f"Pick one or more {source.lower()} for {name}.")
+                return name, None
+            people = tuple(options[p] for p in picked)
+        rows = compare_rows(source, scoring, people)
+        parts = [(c if c != "dancer_role" or source == "Dancers" else "role", label) for c, label in CODE_PARTS]
+        table = rows[code_filters(rows, parts, f"cmp_{side}_{source}_{scoring}")]
+        st.caption(f"{len(table)} of {len(rows)} rounds")
+        show_table(table[COMPARE_COLUMNS[source, "YN" if scoring == "YN" else "RP"]])
+        return name, table
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def table_columns(table):
+    """The column names of a table in the dataset (empty if they can't be read)."""
+    try:
+        return set(query("SELECT column_name FROM `{ds}.INFORMATION_SCHEMA.COLUMNS` WHERE table_name = @t",
+                         t=table).column_name)
+    except Exception:
+        return set()
+
+
+def judge_distances(rows):
+    """Every mark the judges in rows gave in their rounds, as a distance from the result.
+
+    judge_marks numbers the judges by column (judge_no). Returns None if it can't be tied to a judge.
+    """
+    pairs = tuple(sorted(set(rows.judge_id + "#" + rows.full_code)))
+    codes = tuple(sorted(set(rows.full_code)))
+    if "judge_id" in table_columns("judge_marks"):
+        judge, join = "m.judge_id", ""
+    elif "judge_no" in table_columns("judge_rp") and "judge_no" in table_columns("judge_marks"):
+        judge, join = "j.judge_id", "JOIN `{ds}.judge_rp` j ON j.full_code = m.full_code AND j.judge_no = m.judge_no"
+    else:
+        return None
+    try:
+        return query(f"""
+            SELECT m.distance FROM `{{ds}}.judge_marks` m JOIN `{{ds}}.dancer_rp` d USING (full_code, entry_no) {join}
+            WHERE m.full_code IN UNNEST(@codes) AND CONCAT(CAST({judge} AS STRING), '#', m.full_code) IN UNNEST(@pairs)
+              AND d.placement IS NOT NULL AND m.distance IS NOT NULL
+        """, codes=codes, pairs=pairs).distance
+    except Exception:
+        return None
+
+
+def compare_distances(source, rows):
+    """The judges' distances from the result behind one RP or RW dataset (None if they can't be read)."""
+    if source == "Judges":
+        return judge_distances(rows)
+    if source == "Rounds":
+        return query("""
+            SELECT m.distance FROM `{ds}.judge_marks` m JOIN `{ds}.dancer_rp` d USING (full_code, entry_no)
+            WHERE m.full_code IN UNNEST(@codes) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
+        """, codes=tuple(sorted(set(rows.full_code)))).distance
+    # Dancers: the marks for each of their placed entries (a couple in the dataset twice counts once)
+    placed = rows[rows.entry_no.notna() & rows.placement.notna()]
+    if placed.empty:
+        return pd.Series(dtype=float)
+    entries = tuple(sorted(set(placed.full_code + "#" + placed.entry_no.astype(int).astype(str))))
+    return query("""
+        SELECT distance FROM `{ds}.judge_marks`
+        WHERE CONCAT(full_code, '#', CAST(entry_no AS STRING)) IN UNNEST(@entries) AND distance IS NOT NULL
+    """, entries=entries).distance
+
+
+def summary(values):
+    """Min, Q1, Median, Mean, Q3 and Max of some values, in the form distance_chart takes."""
+    v = values.astype(float)
+    return pd.Series({"min": v.min(), "q1": v.quantile(0.25), "median": v.median(), "mean": v.mean(),
+                      "q3": v.quantile(0.75), "max": v.max()})
+
+
+def compare_measure(source, scoring, datasets):
+    """What gets charted for each dataset: the values, and how to label and explain them."""
+    unit = "places" if scoring == "RP" else "points"
+    if scoring == "YN":
+        if source == "Dancers":
+            values = [100 * rows.yes_votes / rows.num_judges for _, rows in datasets]
+            return dict(values=values, kind="YN", x_max=100.0, x_title="Judges Voting Yes (%)", count="Rounds",
+                        value="Yes Votes (%)", y_title="Share of Rounds (%)", text=COMPARE_YN_DANCERS)
+        values = [rows.percent_correct for _, rows in datasets]
+        return dict(values=values, kind="YN", x_max=100.0, x_title="Callback Accuracy per Round (%)", count="Rounds",
+                    value="Accuracy (%)", y_title="Share of Rounds (%)",
+                    text=COMPARE_YN_JUDGES if source == "Judges" else COMPARE_YN_ROUNDS)
+    values = [compare_distances(source, rows) for _, rows in datasets]
+    if any(v is None for v in values):   # judges' marks can't be told apart: chart each round's average
+        values = [rows["mean"] for _, rows in datasets]
+        return dict(values=values, kind="avg", x_max=None, x_title=f"Judge's Average Distance per Round ({unit})",
+                    count="Rounds", value="Avg Distance", y_title="Share of Rounds (%)",
+                    text=COMPARE_JUDGE_AVERAGES.format(unit=unit))
+    return dict(values=values, kind=scoring, x_max=None, x_title=f"Distance from Result ({unit})", count="Marks",
+                value="Distance", y_title="Share of Judges' Marks (%)", text=COMPARE_DISTANCES.format(unit=unit))
+
+
+COMPARE_DISTANCES = """
+Each bar is a share of the dataset's judge marks: for every finalist in its rounds, how far each judge's mark was
+from that finalist's result ({unit}). Both charts use the same axes, so their shapes can be compared directly.
+- **Min / Max**: the closest and furthest any judge was. **Mean** (solid line): the average distance.
+- **Q1 / Q3**: a quarter of the marks were closer than Q1, a quarter further than Q3. The shaded band between them
+  is the **IQR**. A dataset with its bars further left had judges closer to the results.
+"""
+COMPARE_JUDGE_AVERAGES = """
+Each bar is a share of the dataset's rounds: the judge's average distance from the results in that round ({unit}).
+The judges' individual marks can't be matched to a judge yet, so this charts each round's average instead.
+**Min / Max**, **Mean** (solid line) and **Q1 / Q3** (the shaded **IQR** between them) are taken over those rounds.
+"""
+COMPARE_YN_ROUNDS = """
+Each bar is a share of the dataset's rounds: the round's callback accuracy, the share of all the judges' yes marks
+that went to dancers who advanced. **Min / Max**, **Mean** (solid line) and **Q1 / Q3** (the shaded **IQR** between
+them) are taken over the rounds. Further right means the judges agreed more with who advanced.
+"""
+COMPARE_YN_JUDGES = """
+Each bar is a share of the dataset's rounds: the judge's callback accuracy in that round, the share of their yes
+marks that went to dancers who advanced. **Min / Max**, **Mean** (solid line) and **Q1 / Q3** (the shaded **IQR**
+between them) are taken over the rounds. **Overall Accuracy** in the table pools every mark.
+"""
+COMPARE_YN_DANCERS = """
+Each bar is a share of the dataset's rounds: the share of that round's judges who voted yes for the dancer.
+Alternate marks count as no. **Min / Max**, **Mean** (solid line) and **Q1 / Q3** (the shaded **IQR** between them)
+are taken over the rounds. **Callback %** in the table is the share of rounds where they advanced.
+"""
+
+
+def overlay_chart(series, kind, x_max, x_title, y_title):
+    """Both datasets' curves on one chart, in their own colors, with each dataset's mean marked."""
+    colors = chart_colors()
+    curves, means = [], []
+    for name, values, stats in series:
+        curve = distribution(values.dropna().astype(float), kind, x_max)[1].assign(dataset=name)
+        curves.append(curve)
+        means.append({"dataset": name, "value": float(stats["mean"])})
+    names = [name for name, _, _ in series]
+    color = alt.Color("dataset:N", scale=alt.Scale(domain=names, range=[colors["a"], colors["b"]]),
+                      legend=alt.Legend(title=None, orient="top"))
+    x = alt.X("distance:Q", title=x_title,
+              scale=alt.Scale(domain=[-0.5, x_max + 0.5] if kind == "RP" else [0, x_max * 1.05], nice=False),
+              axis=alt.Axis(values=list(range(int(x_max) + 1)), format="d") if kind == "RP" else alt.Axis())
+    line = alt.Chart(pd.concat(curves)).mark_line(strokeWidth=2, interpolate="monotone", point=kind == "RP").encode(
+        x=x, y=alt.Y("percent:Q", title=y_title), color=color,
+        tooltip=[alt.Tooltip("dataset:N", title="Dataset"), alt.Tooltip("distance:Q", title="Value", format=".2f"),
+                 alt.Tooltip("percent:Q", title="Share (%)", format=".1f")])
+    rule = alt.Chart(pd.DataFrame(means)).mark_rule(strokeWidth=1.5, strokeDash=[4, 3]).encode(
+        x="value:Q", color=color,
+        tooltip=[alt.Tooltip("dataset:N", title="Dataset"), alt.Tooltip("value:Q", title="Mean", format=".2f")])
+    return alt.layer(line, rule).properties(height=340)
+
+
+def compare_table(source, scoring, datasets, measure):
+    """One row of stats per dataset, and the difference between them."""
+    rows_out = []
+    for (name, rows), values in zip(datasets, measure["values"]):
+        stats = summary(values)
+        row = {"Dataset": name, "Rounds": len(rows)}
+        if measure["count"] != "Rounds":
+            row[measure["count"]] = len(values)
+        if scoring == "YN" and source == "Dancers":
+            row["Callback %"] = 100 * rows.advanced.mean()
+        elif scoring == "YN":
+            row["Overall Accuracy"] = 100 * rows.correct.sum() / rows.total.sum() if rows.total.sum() else np.nan
+        elif source == "Dancers":
+            finals = rows[(rows.round_id == FINAL_ROUND) & rows.placement.notna()]
+            row.update({"Finals": len(finals), "Wins": int((finals.placement == 1).sum()),
+                        "Avg Place": finals.placement.mean()})
+        row.update({"Mean": stats["mean"], "Median": stats["median"], "Min": stats["min"], "Q1": stats.q1,
+                    "Q3": stats.q3, "Max": stats["max"], "IQR": stats.q3 - stats.q1})
+        rows_out.append(row)
+    table = pd.DataFrame(rows_out)
+    numbers = table.columns.drop("Dataset")
+    difference = table[numbers].iloc[1] - table[numbers].iloc[0]
+    table.loc[len(table)] = {"Dataset": f"{table.Dataset[1]} − {table.Dataset[0]}", **difference.to_dict()}
+    percent = {"Callback %", "Overall Accuracy"} | ({"Mean", "Median", "Min", "Q1", "Q3", "Max", "IQR"}
+                                                    if scoring == "YN" else set())
+    config = {c: st.column_config.NumberColumn(format="%.1f%%" if c in percent else
+                                               "%d" if c in ("Rounds", "Marks", "Finals", "Wins") else "%.2f")
+              for c in numbers}
+    st.dataframe(table, hide_index=True, width="stretch", column_config=config)
+
+
+def compare_results(source, scoring, datasets):
+    """The charts and stats for two datasets, on shared axes."""
+    measure = compare_measure(source, scoring, datasets)
+    # Two datasets with the same name would share a legend entry
+    names = [name for name, _ in datasets]
+    if names[0] == names[1]:
+        names = [f"{name} ({side})" for name, side in zip(names, "AB")]
+    datasets = [(name, rows) for name, (_, rows) in zip(names, datasets)]
+    values = [v.dropna().astype(float) if v is not None else pd.Series(dtype=float) for v in measure["values"]]
+    measure["values"] = values
+    kind = measure["kind"]
+
+    st.header("Comparison")
+    if kind == "avg":
+        st.caption("The judges' individual marks can't be matched to each judge, so these charts use each "
+                   "round's average distance.")
+    empty = [name for name, v in zip(names, values) if v.empty]
+    if empty:
+        st.warning(f"No judge marks to chart for {' and '.join(empty)}.")
+        return
+    x_max = measure["x_max"] or max(1.0, *(float(v.max()) for v in values))
+    if kind == "RP":
+        x_max = float(np.ceil(x_max))
+    y_max = 1.35 * max(max(bars.percent.max(), curve.percent.max())
+                       for bars, curve in (distribution(v, kind, x_max) for v in values))
+    stats = [summary(v) for v in values]
+
+    compare_table(source, scoring, datasets, measure)
+    columns = st.columns(2)
+    colors = chart_colors()
+    for column, name, dot, v, s in zip(columns, names, (colors["a"], colors["b"]), values, stats):
+        with column:
+            # The dot matches the dataset's color in the chart of both datasets
+            st.markdown(f'<span style="color:{dot}">●</span> **{escape(name)}**', unsafe_allow_html=True)
+            st.altair_chart(distance_chart(v, s, kind, x_max=x_max, y_max=y_max, x_title=measure["x_title"],
+                                           y_title=measure["y_title"], count_title=measure["count"],
+                                           value_title=measure["value"]), width="stretch")
+            st.caption(f"{len(v):,} {measure['count'].lower()}")
+    st.markdown("**Both Datasets**")
+    st.caption("The curves from the two charts above on one chart. The dashed lines are each dataset's mean.")
+    st.altair_chart(overlay_chart(list(zip(names, values, stats)), kind, x_max, measure["x_title"],
+                                  measure["y_title"]), width="stretch")
+    explain(measure["text"])
+
+
+def compare_page():
+    st.header("Compare")
+    st.caption("Build two datasets from the same source by filtering the parts of the FullCode, then press "
+               "Compare to chart them side by side.")
+    left, right = st.columns(2)
+    source = left.radio("Source", SOURCES, horizontal=True, key="cmp_source",
+                        help="Judges: the rounds those judges marked. Rounds: whole rounds. "
+                             "Dancers: those dancers' results.")
+    scoring = right.radio("Scoring", list(SCORINGS), format_func=SCORINGS.get, horizontal=True, key="cmp_scoring",
+                          help="Both datasets use the same scoring, so their charts share units.")
+    datasets = [compare_dataset(side, source, scoring) for side in "AB"]
+
+    ready = all(rows is not None and len(rows) for _, rows in datasets)
+    person = PERSON_COLUMN.get(source)
+    signature = (source, scoring) + tuple(
+        (name, tuple(rows.full_code), tuple(rows[person]) if person else ()) if rows is not None else (name,)
+        for name, rows in datasets)
+    if st.button("Compare", type="primary", disabled=not ready,
+                 help=None if ready else "Both datasets need at least one round."):
+        st.session_state["cmp_result"] = {"signature": signature, "source": source, "scoring": scoring,
+                                          "datasets": [(name, rows.copy()) for name, rows in datasets]}
+    result = st.session_state.get("cmp_result")
+    if not result or (result["source"], result["scoring"]) != (source, scoring):
+        return
+    st.divider()
+    if result["signature"] != signature:
+        st.info("The datasets have changed since these charts were made. Press Compare to update them.")
+    compare_results(source, scoring, result["datasets"])
+
+
 PAGES = {"Overview": overview, "Judge Profile": judge_profile, "Event Results": event_results,
-         ROUND_PAGE: round_summary, "Judge Pairs": judge_pairs, "Dancer Stats": dancer_stats}
+         ROUND_PAGE: round_summary, "Judge Pairs": judge_pairs, "Dancer Stats": dancer_stats,
+         COMPARE_PAGE: compare_page}
 st.sidebar.title("WCS Judging Results")
 # Links can open a page directly: ?page=Round+Summary&code=... (any capitalization)
 names = list(PAGES)
