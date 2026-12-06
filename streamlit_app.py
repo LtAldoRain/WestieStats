@@ -521,7 +521,7 @@ def raw_results_table(code):
     st.markdown("**Raw Results**")
     st.caption("The round as the results sheet showed it, with every original column. "
                "Columns named after judges hold their marks.")
-    st.dataframe(grid, hide_index=True, width="stretch")
+    st.dataframe(styled(grid), hide_index=True, width="stretch")
     st.download_button("Download the raw results as CSV", grid.to_csv(index=False).encode("utf-8"),
                        file_name=f"{code}.csv", mime="text/csv", key="raw_csv")
 
@@ -784,6 +784,102 @@ def stat_columns(as_percent):
     return columns
 
 
+# ---------------------------------------------------------------- display settings (sidebar)
+
+# Fonts a viewer can pick. Google fonts load from fonts.googleapis.com; "Default" is Streamlit's own.
+FONTS = {
+    "Default": None,
+    "Inter": "'Inter', sans-serif",
+    "Roboto": "'Roboto', sans-serif",
+    "Open Sans": "'Open Sans', sans-serif",
+    "Lato": "'Lato', sans-serif",
+    "Atkinson Hyperlegible (easy to read)": "'Atkinson Hyperlegible', sans-serif",
+    "Merriweather (serif)": "'Merriweather', serif",
+    "Georgia (serif)": "Georgia, 'Times New Roman', serif",
+    "Roboto Mono (monospace)": "'Roboto Mono', monospace",
+}
+GOOGLE_FONTS = {"Inter", "Roboto", "Open Sans", "Lato", "Atkinson Hyperlegible", "Merriweather", "Roboto Mono"}
+TEXT_SIZES = {"Small": 14, "Normal": 16, "Large": 18, "Larger": 20, "Largest": 22}
+# Table color schemes: (cell background, every other row, text), for the light and the dark theme
+TABLE_COLORS = {
+    "Default": None,
+    "Gray stripes": {"light": ("#ffffff", "#f0f2f6", "#191919"), "dark": ("#0e1117", "#1f232c", "#efefef")},
+    "Blue stripes": {"light": ("#ffffff", "#e3eefc", "#10233f"), "dark": ("#0e1117", "#142844", "#e3eefc")},
+    "Green stripes": {"light": ("#ffffff", "#e3f4e8", "#123222"), "dark": ("#0e1117", "#143524", "#e3f4e8")},
+    "Warm": {"light": ("#fffaf2", "#fbecd6", "#3a2512"), "dark": ("#17120c", "#2e2214", "#fbecd6")},
+    "High contrast": {"light": ("#ffffff", "#ffffff", "#000000"), "dark": ("#000000", "#000000", "#ffffff")},
+    "Custom": None,
+}
+DISPLAY_DEFAULTS = {"display_font": "Default", "display_size": "Normal", "display_table": "Default",
+                    "display_bg": "#ffffff", "display_stripe": "#e3eefc", "display_text": "#191919"}
+# Coloring every cell takes about a second per 40,000 cells, so bigger tables keep the default colors
+MAX_STYLED_CELLS = 40_000
+
+
+def theme_type():
+    try:
+        return st.context.theme.type or "dark"
+    except Exception:
+        return "dark"
+
+
+def table_colors():
+    """(background, stripe, text) for tables, or None to leave them as Streamlit draws them."""
+    choice = st.session_state.get("display_table", "Default")
+    if choice == "Custom":
+        return tuple(st.session_state.get(k, DISPLAY_DEFAULTS[k]) for k in ("display_bg", "display_stripe", "display_text"))
+    scheme = TABLE_COLORS.get(choice)
+    return scheme[theme_type()] if scheme else None
+
+
+def styled(df):
+    """The table with the viewer's table colors, as a pandas Styler (or unchanged with the default colors)."""
+    colors = table_colors()
+    if colors is None or df.empty or df.size > MAX_STYLED_CELLS:
+        return df
+    background, stripe, text = colors
+    rows = np.where(np.arange(len(df)) % 2 == 1, f"background-color: {stripe}", f"background-color: {background}")
+    css = pd.DataFrame(np.repeat((pd.Series(rows) + f"; color: {text}").to_numpy()[:, None], df.shape[1], axis=1),
+                       index=df.index, columns=df.columns)
+    return df.style.apply(lambda _: css, axis=None)
+
+
+def reset_display():
+    for key, value in DISPLAY_DEFAULTS.items():
+        st.session_state[key] = value
+
+
+def display_settings():
+    """Sidebar controls for the font, text size and table colors, and the CSS that applies them."""
+    for key, value in DISPLAY_DEFAULTS.items():
+        st.session_state.setdefault(key, value)
+    with st.sidebar.expander("Display"):
+        st.selectbox("Font", list(FONTS), key="display_font")
+        st.select_slider("Text size", list(TEXT_SIZES), key="display_size")
+        st.selectbox("Table colors", list(TABLE_COLORS), key="display_table",
+                     help="Colors for the cells of every table. Header colors follow the light or dark theme, and "
+                          "very big tables (over 40,000 cells) keep the default colors so they stay fast.")
+        if st.session_state.display_table == "Custom":
+            left, middle, right = st.columns(3)
+            left.color_picker("Fill", key="display_bg")
+            middle.color_picker("Stripe", key="display_stripe")
+            right.color_picker("Text", key="display_text")
+        st.button("Reset display", width="stretch", on_click=reset_display)
+        st.caption("Tables and charts keep their own font and size.")
+
+    css = [f"html {{ font-size: {TEXT_SIZES[st.session_state.display_size]}px; }}"]
+    family = FONTS.get(st.session_state.display_font)
+    if family:
+        name = family.split(",")[0].strip("'")
+        if name in GOOGLE_FONTS:
+            css.insert(0, f"@import url('https://fonts.googleapis.com/css2?family={name.replace(' ', '+')}"
+                          ":wght@400;600;700&display=swap');")
+        # Streamlit sets the font on many elements itself, so this covers all of them except icons and code
+        css.append(f".stApp, .stApp *:not([data-testid='stIconMaterial']):not(code):not(pre) "
+                   f"{{ font-family: {family}; }}")
+    st.html(f"<style>{' '.join(css)}</style>")
+
+
 def show_table(df, select_key=None, as_percent=None):
     """Show a table with readable headers. With select_key, one row can be selected; returns the selection.
 
@@ -792,8 +888,8 @@ def show_table(df, select_key=None, as_percent=None):
     """
     columns = stat_columns(percent() if as_percent is None else as_percent)
     if select_key is None:
-        return st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=columns)
-    return st.dataframe(readable(with_links(df)), hide_index=True, width="stretch", column_config=columns,
+        return st.dataframe(styled(readable(with_links(df))), hide_index=True, width="stretch", column_config=columns)
+    return st.dataframe(styled(readable(with_links(df))), hide_index=True, width="stretch", column_config=columns,
                         on_select="rerun", selection_mode="single-row", key=select_key)
 
 
@@ -1279,7 +1375,7 @@ def compare_table(source, scoring, datasets, measure):
     config = {c: st.column_config.NumberColumn(format="%.1f%%" if c in percents else
                                                "%d" if c in ("Rounds", "Marks", "Finals", "Wins") else "%.2f")
               for c in numbers}
-    st.dataframe(table, hide_index=True, width="stretch", column_config=config)
+    st.dataframe(styled(table), hide_index=True, width="stretch", column_config=config)
 
 
 def compare_results(source, scoring, datasets):
@@ -1379,5 +1475,6 @@ st.sidebar.toggle("RP/RW stats as % of the round", key=PCT_KEY,
                   help="Show every judge distance in RP and RW rounds as a percent: for RP, of the number of "
                        "entries (1.2 places among 12 entries is 10%); for RW, of the range between the highest and "
                        "lowest score any judge gave in the round.")
+display_settings()
 st.sidebar.caption("Data: event-results-prod · wcs_results")
 PAGES[page]()
