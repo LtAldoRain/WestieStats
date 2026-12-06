@@ -7,7 +7,9 @@ uploaded by the WCS_Data_Scraping pipeline.
 ## Credentials
 
 The app needs a Google service account that can read the dataset (BigQuery Data Viewer and
-BigQuery Job User).
+BigQuery Job User). Also give it BigQuery Read Session User: the app copies the tables it needs
+into a local DuckDB file when it starts (and again after each upload), and that role lets it use the
+fast BigQuery Storage Read API for the copy (about 15 seconds instead of over a minute).
 
 - **Streamlit Community Cloud:** paste the key into the app's Settings → Secrets as a
   `[gcp_service_account]` table. See `.streamlit/secrets.toml.example`.

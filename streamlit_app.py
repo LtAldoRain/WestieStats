@@ -1,19 +1,29 @@
-"""WCS judging results, read from BigQuery (event-results-prod.wcs_results).
+"""WCS judging results, from BigQuery (event-results-prod.wcs_results).
 
 Local:   streamlit run streamlit_app.py
          (uses .streamlit/secrets.toml, or the key file in the WCS_Data_Scraping folder beside this one)
 Hosted:  Streamlit Community Cloud. Paste the service account key into the app's
          Settings -> Secrets as a [gcp_service_account] table (see .streamlit/secrets.toml.example).
+
+Import mode: the first visit copies the tables the app reads from BigQuery into a local DuckDB file,
+and every page queries that copy (milliseconds, not a BigQuery round trip each). The copy is made
+again only after an upload changes the dataset. raw_results is read from BigQuery one round at a time.
 """
+import re
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html import escape
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import altair as alt
+import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import streamlit as st
-from google.cloud import bigquery
+from google.api_core.exceptions import PermissionDenied
+from google.cloud import bigquery, bigquery_storage
 from google.oauth2 import service_account
 
 PROJECT = "event-results-prod"
@@ -28,34 +38,140 @@ st.set_page_config(page_title="WCS Judging Results", page_icon="💃", layout="w
 # ---------------------------------------------------------------- data access
 
 @st.cache_resource
-def client():
+def credentials():
     try:
-        info = dict(st.secrets["gcp_service_account"])
-        credentials = service_account.Credentials.from_service_account_info(info)
+        return service_account.Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]))
     except Exception:   # no secrets file, or no [gcp_service_account] in it
         if not LOCAL_KEY.exists():
             st.error("No BigQuery credentials. Add [gcp_service_account] to the app's secrets.")
             st.stop()
-        credentials = service_account.Credentials.from_service_account_file(str(LOCAL_KEY))
-    return bigquery.Client(credentials=credentials, project=PROJECT)
+        return service_account.Credentials.from_service_account_file(str(LOCAL_KEY))
+
+
+@st.cache_resource
+def client():
+    return bigquery.Client(credentials=credentials(), project=PROJECT)
+
+
+# The tables copied into the local database, and what to copy. The load columns are left out.
+def _all_but_load(table):
+    return f"SELECT * EXCEPT (source_file, loaded_at) FROM `{{ds}}.{table}`"
+
+
+IMPORTED = {
+    **{name: _all_but_load(name) for name in ("round_rp", "round_yn", "judge_rp", "judge_yn", "dancer_rp",
+                                               "judge_pairs")},
+    **{name: f"SELECT * FROM `{{ds}}.{name}`" for name in ("judges", "events", "divisions", "rounds")},
+    "dancer_rounds": "SELECT * EXCEPT (location, bib, source_file, loaded_at) FROM `{ds}.dancer_rounds`",
+    # RP/RW marks only: callback marks are read from BigQuery one round at a time (raw_results_table)
+    "judge_marks": """SELECT full_code, scoring, entry_no, judge_no, judge_id, mark, distance FROM `{ds}.judge_marks`
+                      WHERE scoring != 'YN'""",
+    # What a round's RP/RW distances are a percent of (as in upload_results.py): the number of
+    # entries for RP, the highest minus the lowest score any judge gave for RW
+    "round_scale": """
+        SELECT r.full_code, IF(r.scoring = 'RW', s.score_range, r.size) AS scale
+        FROM `{ds}.round_rp` r
+        LEFT JOIN (SELECT full_code, MAX(mark) - MIN(mark) AS score_range FROM `{ds}.judge_marks`
+                   WHERE scoring = 'RW' GROUP BY full_code) s USING (full_code)""",
+}
+STAT_COLUMNS = ("mean", "sd", "max", "min", "q1", "q3", "median")
+# The _pct versions, made locally the same way as the BigQuery _pct views
+PERCENT_OF = {"dancer_rp": STAT_COLUMNS, "judge_rp": STAT_COLUMNS, "round_rp": STAT_COLUMNS,
+              "judge_pairs": STAT_COLUMNS, "judge_marks": ("distance",), "dancer_rounds": STAT_COLUMNS}
+
+
+def percent_view(name, columns):
+    replaced = ", ".join(f"100 * t.{c} / NULLIF(s.scale, 0) AS {c}" for c in columns)
+    if name == "dancer_rounds":   # keeps its callback rows, which have no scale
+        join, where = "LEFT JOIN", "WHERE t.scoring = 'YN' OR s.scale IS NOT NULL"
+    else:
+        join, where = "JOIN", ""
+    return (f"CREATE VIEW {name}_pct AS SELECT t.* REPLACE ({replaced}), s.scale "
+            f"FROM {name} t {join} round_scale s USING (full_code) {where}")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def data_version():
+    """When the dataset last changed. Checked every 10 minutes; a new value makes a fresh copy."""
+    return str(client().query(f"SELECT MAX(last_modified_time) FROM `{DATASET}.__TABLES__`")
+               .to_dataframe(create_bqstorage_client=False).iloc[0, 0])
+
+
+@st.cache_resource(max_entries=1, show_spinner="Loading the latest results (a few seconds after each update)…")
+def database(version):
+    """A local DuckDB copy of the IMPORTED tables, kept on disk so it uses little memory."""
+    folder = Path(tempfile.gettempdir())
+    for old in folder.glob("westiestats-*.duckdb*"):
+        try:
+            old.unlink()
+        except OSError:       # still open somewhere
+            pass
+    path = folder / ("westiestats-" + re.sub(r"\W", "", version) + ".duckdb")
+    db = duckdb.connect(str(path))
+    db.execute("SET memory_limit = '400MB'")
+    reader = bigquery_storage.BigQueryReadClient(credentials=credentials())
+
+    def fetch(name):
+        job = client().query(IMPORTED[name].replace("{ds}", DATASET))
+        try:      # the Storage Read API is much faster, but needs the BigQuery Read Session User role
+            return name, job.to_arrow(bqstorage_client=reader)
+        except PermissionDenied:
+            return name, job.to_arrow(create_bqstorage_client=False)
+
+    with ThreadPoolExecutor(6) as pool:
+        for job in as_completed([pool.submit(fetch, name) for name in IMPORTED]):
+            name, data = job.result()
+            db.register("incoming", data)
+            db.execute(f"CREATE TABLE {name} AS SELECT * FROM incoming")
+            db.unregister("incoming")
+            del data
+    for name, columns in PERCENT_OF.items():
+        db.execute(percent_view(name, columns))
+    return db
+
+
+# DuckDB gives some numbers types pandas handles badly (SUM of integers is a 128-bit decimal);
+# turn them into the types BigQuery gave, with nullable integers and booleans
+def frame(table):
+    for i, field in enumerate(table.schema):
+        if pa.types.is_decimal(field.type) and field.type.scale == 0:
+            table = table.set_column(i, field.name, table.column(i).cast(pa.int64()))
+        elif pa.types.is_decimal(field.type) or pa.types.is_floating(field.type) and field.type != pa.float64():
+            table = table.set_column(i, field.name, table.column(i).cast(pa.float64()))
+        elif pa.types.is_integer(field.type) and field.type != pa.int64():
+            table = table.set_column(i, field.name, table.column(i).cast(pa.int64(), safe=False))
+    return table.to_pandas(types_mapper={pa.int64(): pd.Int64Dtype(), pa.bool_(): pd.BooleanDtype()}.get)
+
+
+def query(sql, **params):
+    """Run a query on the local copy. Params become $name parameters (ints, strings, or tuples of strings)."""
+    return local_query(sql, data_version(), **params)
+
+
+@st.cache_data(max_entries=500, show_spinner=False)
+def local_query(sql, version, **params):
+    cursor = database(version).cursor()   # one cursor per call: pages run in several threads
+    try:
+        values = {k: list(v) if isinstance(v, tuple) else v for k, v in params.items()}
+        return frame(cursor.sql(sql, params=values or None).to_arrow_table())
+    finally:
+        cursor.close()
 
 
 @st.cache_data(ttl=3600, show_spinner="Loading from BigQuery…")
-def query(sql, **params):
-    """Run a query. Params become @name parameters (ints, strings, or tuples of strings)."""
+def bigquery_query(sql, **params):
+    """Run a query on BigQuery itself, for the tables too big to copy. Params become @name parameters."""
     kinds = {int: "INT64", str: "STRING"}
     config = bigquery.QueryJobConfig(query_parameters=[
-        bigquery.ArrayQueryParameter(name, "STRING", list(value)) if isinstance(value, tuple)
-        else bigquery.ScalarQueryParameter(name, kinds[type(value)], value)
-        for name, value in params.items()])
-    return client().query(sql.replace("{ds}", DATASET), job_config=config).to_dataframe()
+        bigquery.ScalarQueryParameter(name, kinds[type(value)], value) for name, value in params.items()])
+    return client().query(sql.replace("{ds}", DATASET), job_config=config).to_dataframe(create_bqstorage_client=False)
 
 
 # Every result table with names joined in (the tables store IDs)
 NAMES = """
-  LEFT JOIN `{ds}.events` e USING (event_id)
-  LEFT JOIN `{ds}.divisions` d USING (division_id)
-  LEFT JOIN `{ds}.rounds` ro USING (round_id)
+  LEFT JOIN events e USING (event_id)
+  LEFT JOIN divisions d USING (division_id)
+  LEFT JOIN rounds ro USING (round_id)
 """
 
 
@@ -123,10 +239,10 @@ def overview():
     st.header("Overview")
     totals = query("""
         SELECT
-          (SELECT COUNT(DISTINCT CONCAT(event_id, '-', year)) FROM `{ds}.round_rp`) AS events,
-          (SELECT COUNT(DISTINCT judge_id) FROM `{ds}.judge_rp`) AS judges,
-          (SELECT COUNT(*) FROM `{ds}.round_rp`) + (SELECT COUNT(*) FROM `{ds}.round_yn`) AS rounds,
-          (SELECT COUNT(*) FROM `{ds}.dancer_rp`) AS finalists
+          (SELECT COUNT(DISTINCT CONCAT(event_id, '-', year)) FROM round_rp) AS events,
+          (SELECT COUNT(DISTINCT judge_id) FROM judge_rp) AS judges,
+          (SELECT COUNT(*) FROM round_rp) + (SELECT COUNT(*) FROM round_yn) AS rounds,
+          (SELECT COUNT(*) FROM dancer_rp) AS finalists
     """).iloc[0]
     cols = st.columns(4)
     for col, (label, value) in zip(cols, [("Events", totals.events), ("Judges", totals.judges),
@@ -136,7 +252,7 @@ def overview():
     by_year = query("""
         SELECT year, COUNT(DISTINCT event_id) AS events, COUNT(*) AS finals,
                ROUND(AVG(mean), 2) AS avg_distance
-        FROM `{ds}.%s` WHERE scoring = 'RP' GROUP BY year ORDER BY year
+        FROM %s WHERE scoring = 'RP' GROUP BY year ORDER BY year
     """ % t("round_rp"))
     left, right = st.columns(2)
     chart = readable(by_year.assign(year=by_year.year.astype(str)))
@@ -148,7 +264,7 @@ def overview():
 
     callbacks = query("""
         SELECT year, ROUND(100 * SUM(correct) / SUM(total), 1) AS percent_correct
-        FROM `{ds}.round_yn` GROUP BY year ORDER BY year
+        FROM round_yn GROUP BY year ORDER BY year
     """)
     st.subheader("Callback Accuracy by Year")
     st.caption("Share of judges' yes marks given to dancers who advanced.")
@@ -159,8 +275,8 @@ def judge_profile():
     st.header("Judge Profile")
     judges = query("""
         SELECT j.judge_id, j.name, COUNT(*) AS rounds
-        FROM (SELECT judge_id FROM `{ds}.judge_rp` UNION ALL SELECT judge_id FROM `{ds}.judge_yn`)
-        JOIN `{ds}.judges` j USING (judge_id)
+        FROM (SELECT judge_id FROM judge_rp UNION ALL SELECT judge_id FROM judge_yn)
+        JOIN judges j USING (judge_id)
         WHERE NOT STARTS_WITH(j.name, 'JUDGE ')
         GROUP BY 1, 2 ORDER BY name
     """)
@@ -173,18 +289,18 @@ def judge_profile():
     finals = query(f"""
         SELECT r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
                r.scoring, r.mean, r.size, r.full_code
-        FROM `{{ds}}.{t("judge_rp")}` r {NAMES}
-        WHERE r.judge_id = @judge ORDER BY r.year DESC, event
+        FROM {t("judge_rp")} r {NAMES}
+        WHERE r.judge_id = $judge ORDER BY r.year DESC, event
     """, judge=judge_id)
     callbacks = query(f"""
         SELECT r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
                r.correct, r.total, r.percent_correct, r.size, r.full_code
-        FROM `{{ds}}.judge_yn` r {NAMES}
-        WHERE r.judge_id = @judge ORDER BY r.year DESC, event
+        FROM judge_yn r {NAMES}
+        WHERE r.judge_id = $judge ORDER BY r.year DESC, event
     """, judge=judge_id)
     overall = query(f"""
-        SELECT (SELECT AVG(mean) FROM `{{ds}}.{t("judge_rp")}` WHERE scoring = 'RP') AS rp,
-               (SELECT 100 * SUM(correct) / SUM(total) FROM `{{ds}}.judge_yn`) AS yn
+        SELECT (SELECT AVG(mean) FROM {t("judge_rp")} WHERE scoring = 'RP') AS rp,
+               (SELECT 100 * SUM(correct) / SUM(total) FROM judge_yn) AS yn
     """).iloc[0]
 
     rp = finals[finals.scoring == "RP"]
@@ -224,8 +340,8 @@ def judge_profile():
 def event_results():
     st.header("Event Results")
     events = query("""
-        SELECT DISTINCT r.year, r.event_id, e.name FROM `{ds}.round_rp` r
-        JOIN `{ds}.events` e USING (event_id) ORDER BY year DESC, name
+        SELECT DISTINCT r.year, r.event_id, e.name FROM round_rp r
+        JOIN events e USING (event_id) ORDER BY year DESC, name
     """)
     left, right = st.columns([1, 3])
     year = left.selectbox("Year", sorted(events.year.unique(), reverse=True))
@@ -236,14 +352,14 @@ def event_results():
     finals = query(f"""
         SELECT r.full_code, r.comp_type, d.code AS division, r.role, ro.name AS round, r.scoring,
                r.mean, r.median, r.max, r.num_judges, r.size, r.tier
-        FROM `{{ds}}.{t("round_rp")}` r {NAMES}
-        WHERE r.event_id = @event AND r.year = @year ORDER BY r.comp_type, division
+        FROM {t("round_rp")} r {NAMES}
+        WHERE r.event_id = $event AND r.year = $year ORDER BY r.comp_type, division
     """, event=event_id, year=int(year))
     callbacks = query(f"""
         SELECT r.full_code, r.comp_type, d.code AS division, r.role, ro.name AS round,
                r.correct, r.total, r.percent_correct, r.num_judges, r.size, r.tier
-        FROM `{{ds}}.round_yn` r {NAMES}
-        WHERE r.event_id = @event AND r.year = @year ORDER BY r.comp_type, division, r.round_id
+        FROM round_yn r {NAMES}
+        WHERE r.event_id = $event AND r.year = $year ORDER BY r.comp_type, division, r.round_id
     """, event=event_id, year=int(year))
 
     st.subheader("Finals")
@@ -257,8 +373,8 @@ def event_results():
     if code:
         table, value = ("judge_yn", "percent_correct") if code.endswith("-YN") else (t("judge_rp"), "mean")
         judges = query(f"""
-            SELECT j.name AS judge, r.{value}, r.size FROM `{{ds}}.{table}` r
-            JOIN `{{ds}}.judges` j USING (judge_id) WHERE r.full_code = @code ORDER BY r.{value}
+            SELECT j.name AS judge, r.{value}, r.size FROM {table} r
+            JOIN judges j USING (judge_id) WHERE r.full_code = $code ORDER BY r.{value}
         """, code=code)
         chart = readable(judges)
         st.bar_chart(chart, x="Judge", y=chart.columns[1], horizontal=True)
@@ -268,8 +384,8 @@ def judge_pairs():
     st.header("Judge Pairs")
     st.caption("How far apart two judges' placements were in the finals they judged together. Lower means they agreed more.")
     judges = query("""
-        SELECT j.judge_id, j.name FROM `{ds}.judges` j
-        WHERE judge_id IN (SELECT judge_1_id FROM `{ds}.judge_pairs` UNION DISTINCT SELECT judge_2_id FROM `{ds}.judge_pairs`)
+        SELECT j.judge_id, j.name FROM judges j
+        WHERE judge_id IN (SELECT judge_1_id FROM judge_pairs UNION DISTINCT SELECT judge_2_id FROM judge_pairs)
           AND NOT STARTS_WITH(j.name, 'JUDGE ')
         ORDER BY name
     """)
@@ -285,8 +401,8 @@ def judge_pairs():
         b = int(judges.loc[judges.name == second, "judge_id"].iloc[0])
         rows = query(f"""
             SELECT p.year, e.name AS event, p.full_code, p.size, p.mean, p.median, p.max
-            FROM `{{ds}}.{t("judge_pairs")}` p LEFT JOIN `{{ds}}.events` e USING (event_id)
-            WHERE p.judge_1_id = LEAST(@a, @b) AND p.judge_2_id = GREATEST(@a, @b)
+            FROM {t("judge_pairs")} p LEFT JOIN events e USING (event_id)
+            WHERE p.judge_1_id = LEAST($a, $b) AND p.judge_2_id = GREATEST($a, $b)
             ORDER BY p.year DESC
         """, a=a, b=b)
         if rows.empty:
@@ -300,10 +416,10 @@ def judge_pairs():
     minimum = st.slider("Minimum Finals Judged Together", 1, 20, 3)
     similar = query(f"""
         SELECT j.name AS judge, COUNT(*) AS finals, ROUND(AVG(p.mean), 2) AS avg_distance
-        FROM `{{ds}}.{t("judge_pairs")}` p
-        JOIN `{{ds}}.judges` j ON j.judge_id = IF(p.judge_1_id = @a, p.judge_2_id, p.judge_1_id)
-        WHERE @a IN (p.judge_1_id, p.judge_2_id) AND NOT STARTS_WITH(j.name, 'JUDGE ')
-        GROUP BY judge HAVING finals >= @minimum ORDER BY avg_distance
+        FROM {t("judge_pairs")} p
+        JOIN judges j ON j.judge_id = IF(p.judge_1_id = $a, p.judge_2_id, p.judge_1_id)
+        WHERE $a IN (p.judge_1_id, p.judge_2_id) AND NOT STARTS_WITH(j.name, 'JUDGE ')
+        GROUP BY judge HAVING finals >= $minimum ORDER BY avg_distance
     """, a=a, minimum=minimum)
     if similar.empty:
         st.warning("No judges meet that minimum.")
@@ -322,9 +438,9 @@ def round_summary():
     rounds = query(f"""
         SELECT r.full_code, r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
                r.round_id, r.scoring
-        FROM (SELECT full_code, year, event_id, comp_type, division_id, role, round_id, scoring FROM `{{ds}}.round_rp`
+        FROM (SELECT full_code, year, event_id, comp_type, division_id, role, round_id, scoring FROM round_rp
               UNION ALL
-              SELECT full_code, year, event_id, comp_type, division_id, role, round_id, 'YN' FROM `{{ds}}.round_yn`) r
+              SELECT full_code, year, event_id, comp_type, division_id, role, round_id, 'YN' FROM round_yn) r
         {NAMES}
         ORDER BY r.year DESC, event, r.comp_type, division, r.round_id
     """)
@@ -351,7 +467,7 @@ def round_summary():
     st.caption(f"`{code}`  ·  scored {scoring}")
     dancers = query("""
         SELECT entry_no, dancer, dancer_role, partner, placement, advanced, num_judges, yes_votes
-        FROM `{ds}.dancer_rounds` WHERE full_code = @code
+        FROM dancer_rounds WHERE full_code = $code
     """, code=code)
     (callback_round if scoring == "YN" else placement_round)(code, scoring, int(info.round_id), dancers)
     raw_results_table(code)
@@ -368,11 +484,18 @@ def raw_results_table(code):
     raw_results holds the header (row 0) and every non-judge cell; the judges' marks come from
     judge_marks, where judge_no n is the n-th judge column and entry_no is the row.
     """
-    cells = query("SELECT row_no, col_no, `column`, value FROM `{ds}.raw_results` WHERE full_code = @code", code=code)
+    # Both in one BigQuery trip: marks rows have no col_no
+    both = bigquery_query("""
+        SELECT row_no, col_no, `column`, value, NULL AS judge_no, NULL AS mark
+        FROM `{ds}.raw_results` WHERE full_code = @code
+        UNION ALL
+        SELECT entry_no, NULL, NULL, NULL, judge_no, mark
+        FROM `{ds}.judge_marks` WHERE full_code = @code AND mark IS NOT NULL
+    """, code=code)
+    cells = both[both.col_no.notna()].drop(columns=["judge_no", "mark"])
     if cells.empty:
         return
-    marks = query("SELECT entry_no, judge_no, mark FROM `{ds}.judge_marks` WHERE full_code = @code AND mark IS NOT NULL",
-                  code=code)
+    marks = both.loc[both.col_no.isna(), ["row_no", "judge_no", "mark"]].rename(columns={"row_no": "entry_no"})
     header = cells[cells.row_no == 0].sort_values("col_no")
     judge_columns = header.loc[header.value == "judge", "col_no"].tolist()
     body = cells[cells.row_no > 0]
@@ -404,8 +527,8 @@ def raw_results_table(code):
 
 
 def callback_round(code, scoring, round_id, dancers):
-    stats = query("SELECT * FROM `{ds}.round_yn` WHERE full_code = @code", code=code).iloc[0]
-    overall = query("SELECT 100 * SUM(correct) / SUM(total) AS pct FROM `{ds}.round_yn` WHERE round_id = @r",
+    stats = query("SELECT * FROM round_yn WHERE full_code = $code", code=code).iloc[0]
+    overall = query("SELECT 100 * SUM(correct) / SUM(total) AS pct FROM round_yn WHERE round_id = $r",
                     r=round_id).iloc[0].pct
     cols = st.columns(5)
     cols[0].metric("Entries", int(stats["size"]))
@@ -417,8 +540,8 @@ def callback_round(code, scoring, round_id, dancers):
     cols[4].metric("Tier", "–" if pd.isna(stats.tier) else int(stats.tier))
 
     judges = query("""
-        SELECT j.name AS judge, r.correct, r.total, r.percent_correct FROM `{ds}.judge_yn` r
-        JOIN `{ds}.judges` j USING (judge_id) WHERE r.full_code = @code ORDER BY r.percent_correct DESC
+        SELECT j.name AS judge, r.correct, r.total, r.percent_correct FROM judge_yn r
+        JOIN judges j USING (judge_id) WHERE r.full_code = $code ORDER BY r.percent_correct DESC
     """, code=code)
     left, right = st.columns(2)
     left.markdown("**Judges**")
@@ -432,8 +555,8 @@ def callback_round(code, scoring, round_id, dancers):
 
 
 def placement_round(code, scoring, round_id, dancers):
-    stats = query(f"SELECT * FROM `{{ds}}.{t('round_rp')}` WHERE full_code = @code", code=code).iloc[0]
-    overall = query(f"SELECT AVG(mean) AS mean FROM `{{ds}}.{t('round_rp')}` WHERE scoring = @s AND round_id = @r",
+    stats = query(f"SELECT * FROM {t('round_rp')} WHERE full_code = $code", code=code).iloc[0]
+    overall = query(f"SELECT AVG(mean) AS mean FROM {t('round_rp')} WHERE scoring = $s AND round_id = $r",
                     s=scoring, r=round_id).iloc[0]["mean"]
     units = unit(scoring)
     gap = stats["mean"] - overall
@@ -449,8 +572,8 @@ def placement_round(code, scoring, round_id, dancers):
     cols[5].metric("Tier", "–" if pd.isna(stats.tier) else int(stats.tier))
 
     marks = query(f"""
-        SELECT m.distance FROM `{{ds}}.{t("judge_marks")}` m JOIN `{{ds}}.dancer_rp` d USING (full_code, entry_no)
-        WHERE m.full_code = @code AND d.placement IS NOT NULL AND m.distance IS NOT NULL
+        SELECT m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no)
+        WHERE m.full_code = $code AND d.placement IS NOT NULL AND m.distance IS NOT NULL
     """, code=code)
     if len(marks):
         st.markdown("**Distribution of Judge Distances**")
@@ -459,14 +582,14 @@ def placement_round(code, scoring, round_id, dancers):
 
     judges = query(f"""
         SELECT j.name AS judge, r.mean, r.median, r.q1, r.q3, r.q3 - r.q1 AS iqr, r.min, r.max
-        FROM `{{ds}}.{t("judge_rp")}` r JOIN `{{ds}}.judges` j USING (judge_id)
-        WHERE r.full_code = @code ORDER BY r.mean
+        FROM {t("judge_rp")} r JOIN judges j USING (judge_id)
+        WHERE r.full_code = $code ORDER BY r.mean
     """, code=code)
     # One row per finalist entry: "Leader & Follower", or "Am & Pro" in pro-am divisions
     results = query(f"""
-        SELECT placement, entry_no, ARRAY_TO_STRING(ARRAY(SELECT n FROM UNNEST([dancer1, dancer2]) n WHERE n IS NOT NULL), ' & ')
+        SELECT placement, entry_no, concat_ws(' & ', dancer1, dancer2)
                  AS dancers, mean, min, q1, q3, max
-        FROM `{{ds}}.{t("dancer_rp")}` WHERE full_code = @code ORDER BY placement IS NULL, placement, entry_no
+        FROM {t("dancer_rp")} WHERE full_code = $code ORDER BY placement IS NULL, placement, entry_no
     """, code=code)
     results["iqr"] = results.q3 - results.q1
     results["dancers"] = results.dancers.replace("", None).fillna("(names not available)")
@@ -481,9 +604,9 @@ def placement_round(code, scoring, round_id, dancers):
         st.bar_chart(readable(judges), x="Judge", y="Mean", horizontal=True)
 
     pairs = query(f"""
-        SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM `{{ds}}.{t("judge_pairs")}` p
-        JOIN `{{ds}}.judges` a ON a.judge_id = p.judge_1_id JOIN `{{ds}}.judges` b ON b.judge_id = p.judge_2_id
-        WHERE p.full_code = @code ORDER BY p.mean
+        SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM {t("judge_pairs")} p
+        JOIN judges a ON a.judge_id = p.judge_1_id JOIN judges b ON b.judge_id = p.judge_2_id
+        WHERE p.full_code = $code ORDER BY p.mean
     """, code=code)
     if len(pairs):
         st.markdown("**Judge Pairs**")
@@ -713,8 +836,8 @@ def couple_chart(row, scoring):
     """The distribution chart for one dancer's result in one RP or RW round."""
     title = f"**{row['name']} · {row.event} {row.year} · {row['round']} · Place {row.placement}**"
     marks = query(f"""
-        SELECT distance FROM `{{ds}}.{t("judge_marks")}`
-        WHERE full_code = @code AND entry_no = @entry AND distance IS NOT NULL
+        SELECT distance FROM {t("judge_marks")}
+        WHERE full_code = $code AND entry_no = $entry AND distance IS NOT NULL
     """, code=row.full_code, entry=int(row.entry_no)) if pd.notna(row.entry_no) and pd.notna(row.placement) else pd.DataFrame()
     stats = row[["min", "q1", "mean", "q3", "max"]].astype(float)
     if marks.empty or stats.isna().any():
@@ -819,8 +942,9 @@ def dancer_stats():
     st.caption("Names are matched without case or accents, so Mcclure and McClure are the same dancer. "
                "Different spellings of a name count as different dancers.")
     dancers = query("""
-        SELECT dancer_key, APPROX_TOP_COUNT(dancer, 1)[OFFSET(0)].value AS name, COUNT(*) AS rounds
-        FROM `{ds}.dancer_rounds` GROUP BY dancer_key ORDER BY name
+        SELECT dancer_key, FIRST(dancer ORDER BY n DESC, dancer) AS name, SUM(n) AS rounds   -- most used spelling
+        FROM (SELECT dancer_key, dancer, COUNT(*) AS n FROM dancer_rounds GROUP BY ALL)
+        GROUP BY dancer_key ORDER BY name, dancer_key
     """)
     labels = dict(zip(dancers.name + "  (" + dancers.rounds.astype(str) + " rounds)", dancers.dancer_key))
     picked = st.multiselect("Dancers", list(labels), placeholder="Type names…")
@@ -834,8 +958,8 @@ def dancer_stats():
                r.advanced, r.num_judges, r.yes_votes, r.size, r.entry_no,
                -- How far the judges were from this finalist's result (RP/RW rounds)
                r.mean, r.min, r.q1, r.q3, r.max, r.median, r.sd
-        FROM `{{ds}}.{t("dancer_rounds")}` r {NAMES}
-        WHERE r.dancer_key IN UNNEST(@keys)
+        FROM {t("dancer_rounds")} r {NAMES}
+        WHERE r.dancer_key IN (SELECT UNNEST($keys))
         ORDER BY r.year DESC, event, r.full_code
     """, keys=keys)
     names = dict(zip(dancers.dancer_key, dancers.name))
@@ -906,14 +1030,15 @@ def compare_people(source):
     if source == "Judges":
         judges = query("""
             SELECT j.judge_id, j.name
-            FROM (SELECT judge_id FROM `{ds}.judge_rp` UNION DISTINCT SELECT judge_id FROM `{ds}.judge_yn`)
-            JOIN `{ds}.judges` j USING (judge_id)
+            FROM (SELECT judge_id FROM judge_rp UNION DISTINCT SELECT judge_id FROM judge_yn)
+            JOIN judges j USING (judge_id)
             WHERE NOT STARTS_WITH(j.name, 'JUDGE ') ORDER BY name
         """)
         return dict(zip(judges.name, judges.judge_id.astype(str)))
     dancers = query("""
-        SELECT dancer_key, APPROX_TOP_COUNT(dancer, 1)[OFFSET(0)].value AS name, COUNT(*) AS rounds
-        FROM `{ds}.dancer_rounds` GROUP BY dancer_key ORDER BY name
+        SELECT dancer_key, FIRST(dancer ORDER BY n DESC, dancer) AS name, SUM(n) AS rounds   -- most used spelling
+        FROM (SELECT dancer_key, dancer, COUNT(*) AS n FROM dancer_rounds GROUP BY ALL)
+        GROUP BY dancer_key ORDER BY name, dancer_key
     """)
     return dict(zip(dancers.name + "  (" + dancers.rounds.astype(str) + " rounds)", dancers.dancer_key))
 
@@ -925,13 +1050,13 @@ def compare_rows(source, scoring, people):
         rows = query(f"""
             SELECT r.full_code, r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
                    r.round_id, r.num_judges, r.size, r.correct, r.total, r.percent_correct
-            FROM `{{ds}}.round_yn` r {NAMES} {order}
+            FROM round_yn r {NAMES} {order}
         """)
     elif source == "Rounds":
         rows = query(f"""
             SELECT r.full_code, r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
                    r.round_id, r.num_judges, r.size, r.mean, r.median, r.min, r.q1, r.q3, r.max
-            FROM `{{ds}}.{t("round_rp")}` r {NAMES} WHERE r.scoring = @scoring {order}
+            FROM {t("round_rp")} r {NAMES} WHERE r.scoring = $scoring {order}
         """, scoring=scoring)
     elif source == "Judges":
         stats = ("r.correct, r.total, r.percent_correct" if scoring == "YN"
@@ -939,9 +1064,9 @@ def compare_rows(source, scoring, people):
         rows = query(f"""
             SELECT j.name AS judge, CAST(r.judge_id AS STRING) AS judge_id, r.full_code, r.year, e.name AS event,
                    r.comp_type, d.code AS division, r.role, ro.name AS round, r.round_id, r.size, {stats}
-            FROM `{{ds}}.{'judge_yn' if scoring == 'YN' else t('judge_rp')}` r {NAMES}
-            JOIN `{{ds}}.judges` j USING (judge_id)
-            WHERE CAST(r.judge_id AS STRING) IN UNNEST(@people) {'' if scoring == 'YN' else 'AND r.scoring = @scoring'}
+            FROM {'judge_yn' if scoring == 'YN' else t('judge_rp')} r {NAMES}
+            JOIN judges j USING (judge_id)
+            WHERE CAST(r.judge_id AS STRING) IN (SELECT UNNEST($people)) {'' if scoring == 'YN' else 'AND r.scoring = $scoring'}
             {order}
         """, people=people, **({} if scoring == "YN" else {"scoring": scoring}))
     else:
@@ -950,8 +1075,8 @@ def compare_rows(source, scoring, people):
                    r.role, ro.name AS round, r.round_id, r.scoring, r.dancer_role, r.partner, r.placement,
                    r.advanced, r.num_judges, r.yes_votes, r.size, r.entry_no,
                    r.mean, r.min, r.q1, r.q3, r.max, r.median
-            FROM `{{ds}}.{t("dancer_rounds")}` r {NAMES}
-            WHERE r.dancer_key IN UNNEST(@people) AND r.scoring = @scoring {order}
+            FROM {t("dancer_rounds")} r {NAMES}
+            WHERE r.dancer_key IN (SELECT UNNEST($people)) AND r.scoring = $scoring {order}
         """, people=people, scoring=scoring)
         names = {key: label.rsplit("  (", 1)[0] for label, key in compare_people("Dancers").items()}
         rows["name"] = rows.dancer_key.map(names)
@@ -993,7 +1118,7 @@ def compare_dataset(side, source, scoring):
 def table_columns(table):
     """The column names of a table in the dataset (empty if they can't be read)."""
     try:
-        return set(query("SELECT column_name FROM `{ds}.INFORMATION_SCHEMA.COLUMNS` WHERE table_name = @t",
+        return set(query("SELECT column_name FROM INFORMATION_SCHEMA.COLUMNS WHERE table_name = $t",
                          t=table).column_name)
     except Exception:
         return set()
@@ -1009,13 +1134,13 @@ def judge_distances(rows):
     if "judge_id" in table_columns("judge_marks"):
         judge, join = "m.judge_id", ""
     elif "judge_no" in table_columns("judge_rp") and "judge_no" in table_columns("judge_marks"):
-        judge, join = "j.judge_id", "JOIN `{ds}.judge_rp` j ON j.full_code = m.full_code AND j.judge_no = m.judge_no"
+        judge, join = "j.judge_id", "JOIN judge_rp j ON j.full_code = m.full_code AND j.judge_no = m.judge_no"
     else:
         return None
     try:
         return query(f"""
-            SELECT m.distance FROM `{{ds}}.{t("judge_marks")}` m JOIN `{{ds}}.dancer_rp` d USING (full_code, entry_no) {join}
-            WHERE m.full_code IN UNNEST(@codes) AND CONCAT(CAST({judge} AS STRING), '#', m.full_code) IN UNNEST(@pairs)
+            SELECT m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no) {join}
+            WHERE m.full_code IN (SELECT UNNEST($codes)) AND CONCAT(CAST({judge} AS STRING), '#', m.full_code) IN (SELECT UNNEST($pairs))
               AND d.placement IS NOT NULL AND m.distance IS NOT NULL
         """, codes=codes, pairs=pairs).distance
     except Exception:
@@ -1028,8 +1153,8 @@ def compare_distances(source, rows):
         return judge_distances(rows)
     if source == "Rounds":
         return query(f"""
-            SELECT m.distance FROM `{{ds}}.{t("judge_marks")}` m JOIN `{{ds}}.dancer_rp` d USING (full_code, entry_no)
-            WHERE m.full_code IN UNNEST(@codes) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
+            SELECT m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no)
+            WHERE m.full_code IN (SELECT UNNEST($codes)) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
         """, codes=tuple(sorted(set(rows.full_code)))).distance
     # Dancers: the marks for each of their placed entries (a couple in the dataset twice counts once)
     placed = rows[rows.entry_no.notna() & rows.placement.notna()]
@@ -1037,8 +1162,8 @@ def compare_distances(source, rows):
         return pd.Series(dtype=float)
     entries = tuple(sorted(set(placed.full_code + "#" + placed.entry_no.astype(int).astype(str))))
     return query(f"""
-        SELECT distance FROM `{{ds}}.{t("judge_marks")}`
-        WHERE CONCAT(full_code, '#', CAST(entry_no AS STRING)) IN UNNEST(@entries) AND distance IS NOT NULL
+        SELECT distance FROM {t("judge_marks")}
+        WHERE CONCAT(full_code, '#', CAST(entry_no AS STRING)) IN (SELECT UNNEST($entries)) AND distance IS NOT NULL
     """, entries=entries).distance
 
 
