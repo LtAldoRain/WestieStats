@@ -768,23 +768,28 @@ def placement_round(code, scoring, round_id, dancers):
             FROM {t("judge_rp")} r JOIN judges j USING (judge_id)
             WHERE r.full_code = $code ORDER BY r.mean
         """, code=code)
-        st.markdown("**Judges**", help="One row per judge, closest to the results first. The stats are over that "
-                                       "judge's marks for every finalist.")
-        st.caption(f"How far each judge's marks were from the results, in {units}. Lower means closer to the final result.")
-        show_table(judges)
+        # Judges table removed: uncomment to show it again.
+        # st.markdown("**Judges**", help="One row per judge, closest to the results first. The stats are over that "
+        #                                "judge's marks for every finalist.")
+        # st.caption(f"How far each judge's marks were from the results, in {units}. Lower means closer to the final result.")
+        # show_table(judges)
         if len(judges):
+            st.markdown("**Each Judge's Mean Distance**",
+                        help=f"Each judge's average distance from the results over every finalist, in {units}. "
+                             "Shorter bars mean closer to the final result.")
             st.bar_chart(readable(judges), x="Judge", y="Mean", horizontal=True)
 
-    if admin:   # judge names and per-judge stats: admins only
-        pairs = query(f"""
-            SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM {t("judge_pairs")} p
-            JOIN judges a ON a.judge_id = p.judge_1_id JOIN judges b ON b.judge_id = p.judge_2_id
-            WHERE p.full_code = $code ORDER BY p.mean
-        """, code=code)
-        if len(pairs):
-            st.markdown("**Judge Pairs**", help="Every pair of judges in this round, closest first.")
-            st.caption("How far apart each pair of judges' placements were. Lower means they agreed more.")
-            show_table(pairs, help_text=PAIR_HELP)
+    # Judge Pairs table removed: uncomment to show it again.
+    # if admin:   # judge names and per-judge stats: admins only
+    #     pairs = query(f"""
+    #         SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM {t("judge_pairs")} p
+    #         JOIN judges a ON a.judge_id = p.judge_1_id JOIN judges b ON b.judge_id = p.judge_2_id
+    #         WHERE p.full_code = $code ORDER BY p.mean
+    #     """, code=code)
+    #     if len(pairs):
+    #         st.markdown("**Judge Pairs**", help="Every pair of judges in this round, closest first.")
+    #         st.caption("How far apart each pair of judges' placements were. Lower means they agreed more.")
+    #         show_table(pairs, help_text=PAIR_HELP)
 
 
 # Chart colors per theme: bars, curve, stat markers, label text, and datasets A and B on the Compare page
