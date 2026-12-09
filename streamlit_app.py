@@ -306,25 +306,19 @@ def auth_ready():
         return False
 
 
-def judge_access():
-    """Which judges the signed-in viewer may see: ALL_JUDGES, a set of names (see same_name), or None.
+def viewer_access():
+    """Which judges the viewer may see, without showing anything.
 
-    Shows the sign-in button or the reason for no access itself. Nothing about the judges is read
-    before this returns.
+    Returns (access, problem). access is ALL_JUDGES, a set of names (see same_name), or None; when it is
+    None, problem says why: "no_auth", "signed_out", "unverified" or "not_listed".
     """
     if not auth_ready():
-        st.info("This page is private, and sign-in hasn't been set up for it yet.")
-        return None
+        return None, "no_auth"
     if not st.user.is_logged_in:
-        st.info("Judge data is private. Sign in with the Google account you were given access with.")
-        st.button("Sign in with Google", type="primary", on_click=st.login)
-        return None
-    email = str(st.user.get("email") or "").strip().lower()
-    st.sidebar.caption(f"Signed in as {email or 'an account with no email'}")
-    st.sidebar.button("Sign out", width="stretch", on_click=st.logout)
+        return None, "signed_out"
     if st.user.get("email_verified") is False:
-        st.warning("Google hasn't verified this account's email address, so it can't be given access.")
-        return None
+        return None, "unverified"
+    email = viewer_email()
     try:
         settings = st.secrets.get("judge_access", {})
         admins = {str(e).strip().lower() for e in settings.get("admins", [])}
@@ -332,12 +326,41 @@ def judge_access():
     except Exception:
         admins, viewers = set(), {}
     if email and email in admins:
-        return ALL_JUDGES
+        return ALL_JUDGES, None
     names = viewers.get(email) if email else None
     if not names:
-        st.warning(f"{email or 'This account'} doesn't have access to judge data.")
-        return None
-    return {same_name(n) for n in ([names] if isinstance(names, str) else names)}
+        return None, "not_listed"
+    return {same_name(n) for n in ([names] if isinstance(names, str) else names)}, None
+
+
+def viewer_email():
+    return str(st.user.get("email") or "").strip().lower()
+
+
+def signed_in_sidebar():
+    """Who's signed in, and a Sign out button, in the sidebar."""
+    if auth_ready() and st.user.is_logged_in:
+        st.sidebar.caption(f"Signed in as {viewer_email() or 'an account with no email'}")
+        st.sidebar.button("Sign out", width="stretch", on_click=st.logout)
+
+
+def judge_access():
+    """viewer_access() for the judge pages: shows the sign-in button or the reason there's no access.
+
+    Nothing about the judges is read before this returns.
+    """
+    access, problem = viewer_access()
+    signed_in_sidebar()
+    if problem == "no_auth":
+        st.info("This page is private, and sign-in hasn't been set up for it yet.")
+    elif problem == "signed_out":
+        st.info("Judge data is private. Sign in with the Google account you were given access with.")
+        st.button("Sign in with Google", type="primary", on_click=st.login)
+    elif problem == "unverified":
+        st.warning("Google hasn't verified this account's email address, so it can't be given access.")
+    elif problem == "not_listed":
+        st.warning(f"{viewer_email() or 'This account'} doesn't have access to judge data.")
+    return access
 
 
 def allowed(judges, access):
@@ -1348,9 +1371,8 @@ def dancer_stats():
 # ---------------------------------------------------------------- compare two datasets
 
 COMPARE_PAGE = "Compare"
-# Judge data hidden: put "Judges" back at the start to show it again.
-# SOURCES = ["Judges", "Rounds", "Dancers"]
 SOURCES = ["Rounds", "Dancers"]
+JUDGE_SOURCE = "Judges"   # only for signed-in viewers with judge access, and only their own judges
 SCORINGS = {"RP": "Relative Placement (RP)", "RW": "Average Score (RW)", "YN": "Callbacks (YN)"}
 # Table columns for each source; RP and RW rounds share theirs
 COMPARE_COLUMNS = {
@@ -1368,15 +1390,20 @@ COMPARE_COLUMNS = {
 PERSON_COLUMN = {"Judges": "judge_id", "Dancers": "dancer_key"}
 
 
-def compare_people(source):
-    """The judges or dancers a dataset can be built from: {label: id as text}."""
+def compare_people(source, access=None):
+    """The judges or dancers a dataset can be built from: {label: id as text}.
+
+    Judges: only those the viewer may see (access, from viewer_access); none without access.
+    """
     if source == "Judges":
-        judges = query("""
+        if access is None:
+            return {}
+        judges = allowed(query("""
             SELECT j.judge_id, j.name
             FROM (SELECT judge_id FROM judge_rp UNION DISTINCT SELECT judge_id FROM judge_yn)
             JOIN judges j USING (judge_id)
             WHERE NOT STARTS_WITH(j.name, 'JUDGE ') ORDER BY name
-        """)
+        """), access)
         return dict(zip(judges.name, judges.judge_id.astype(str)))
     dancers = query("""
         SELECT dancer_key, FIRST(dancer ORDER BY n DESC, dancer) AS name, SUM(n) AS rounds   -- most used spelling
@@ -1409,9 +1436,10 @@ def compare_rows(source, scoring, people):
                    r.comp_type, d.code AS division, r.role, ro.name AS round, r.round_id, r.size, {stats}
             FROM {'judge_yn' if scoring == 'YN' else t('judge_rp')} r {NAMES}
             JOIN judges j USING (judge_id)
-            WHERE CAST(r.judge_id AS STRING) IN (SELECT UNNEST($people)) {'' if scoring == 'YN' else 'AND r.scoring = $scoring'}
+            WHERE TRUE {'' if people is None else 'AND CAST(r.judge_id AS STRING) IN (SELECT UNNEST($people))'}
+              {'' if scoring == 'YN' else 'AND r.scoring = $scoring'}
             {order}
-        """, people=people, **({} if scoring == "YN" else {"scoring": scoring}))
+        """, **({} if people is None else {"people": people}), **({} if scoring == "YN" else {"scoring": scoring}))
     else:
         rows = query(f"""
             SELECT r.dancer_key, r.dancer, r.year, e.name AS event, r.full_code, r.comp_type, d.code AS division,
@@ -1432,7 +1460,7 @@ def compare_rows(source, scoring, people):
     return rows
 
 
-def compare_dataset(side, source, scoring):
+def compare_dataset(side, source, scoring, access=None):
     """One dataset: its name, the judges or dancers in it, FullCode filters and its rounds.
 
     Returns (name, rows); rows is None until the dataset can be built.
@@ -1443,20 +1471,26 @@ def compare_dataset(side, source, scoring):
                              help="Shown on the charts and in the comparison table.").strip() or f"Dataset {side}"
         people = ()
         if source != "Rounds":
-            options = compare_people(source)
-            everyone = source == "Dancers"   # like Rounds: no names picked means every dancer
+            options = compare_people(source, access)
+            # Like Rounds: no names picked means every dancer, or every judge
+            noun = source.lower()
+            if source == "Judges" and access != ALL_JUDGES:
+                tip = ("Leave empty for every judge's rounds, without their names. You can pick only your own "
+                       "judges, to compare them with any set of rounds.")
+                placeholder = "All judges (pick yours to narrow)"
+            else:
+                tip, placeholder = f"Leave empty for every {noun[:-1]}'s results.", f"All {noun} (type names to narrow)"
             picked = st.multiselect(source, list(options), key=f"cmp_{side}_{source}_people",
-                                    placeholder="All dancers (type names to narrow)" if everyone else "Type names…",
-                                    help="Leave empty for every dancer's results." if everyone else None)
-            if not picked and not everyone:
-                st.info(f"Pick one or more {source.lower()} for {name}.")
-                return name, None
+                                    placeholder=placeholder, help=tip)
             people = tuple(options[p] for p in picked) or None
         rows = compare_rows(source, scoring, people)
         parts = [(c if c != "dancer_role" or source == "Dancers" else "role", label) for c, label in CODE_PARTS]
         table = rows[code_filters(rows, parts, f"cmp_{side}_{source}_{scoring}")]
         st.caption(f"{len(table)} of {len(rows)} rounds")
-        show_table(table[COMPARE_COLUMNS[source, "YN" if scoring == "YN" else "RP"]],
+        columns = COMPARE_COLUMNS[source, "YN" if scoring == "YN" else "RP"]
+        if source == "Judges" and access != ALL_JUDGES:   # viewers never see other judges' names
+            columns = [c for c in columns if c != "judge"]
+        show_table(table[columns],
                    as_percent=percent() and scoring != "YN",
                    help_text=DANCER_ROUND_HELP if source == "Dancers" else
                    {"Correct": "This judge's yes marks that went to dancers who advanced.",
@@ -1481,8 +1515,8 @@ def judge_distances(rows):
 
     judge_marks numbers the judges by column (judge_no). Returns None if it can't be tied to a judge.
     """
-    pairs = tuple(sorted(set(rows.judge_id + "#" + rows.full_code)))
-    codes = tuple(sorted(set(rows.full_code)))
+    wanted = rows[["judge_id", "full_code"]].astype(str).drop_duplicates()
+    codes = tuple(sorted(set(wanted.full_code)))
     if "judge_id" in table_columns("judge_marks"):
         judge, join = "m.judge_id", ""
     elif "judge_no" in table_columns("judge_rp") and "judge_no" in table_columns("judge_marks"):
@@ -1490,11 +1524,13 @@ def judge_distances(rows):
     else:
         return None
     try:
-        return query(f"""
-            SELECT m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no) {join}
-            WHERE m.full_code IN (SELECT UNNEST($codes)) AND CONCAT(CAST({judge} AS STRING), '#', m.full_code) IN (SELECT UNNEST($pairs))
-              AND d.placement IS NOT NULL AND m.distance IS NOT NULL
-        """, codes=codes, pairs=pairs).distance
+        # Every mark in those rounds, then only those by the dataset's judges (fast even for every judge)
+        marks = query(f"""
+            SELECT CAST({judge} AS STRING) AS judge_id, m.full_code, m.distance
+            FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no) {join}
+            WHERE m.full_code IN (SELECT UNNEST($codes)) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
+        """, codes=codes)
+        return marks.merge(wanted, on=["judge_id", "full_code"]).distance
     except Exception:
         return None
 
@@ -1707,13 +1743,21 @@ def compare_page():
     st.header("Compare")
     st.caption("Build two datasets from the same source by filtering the parts of the FullCode, then press "
                "Compare to chart them side by side.")
+    access, problem = viewer_access()
+    signed_in_sidebar()
+    sources = SOURCES + ([JUDGE_SOURCE] if access is not None else [])
+    if st.session_state.get("cmp_source") not in sources:   # e.g. Judges, after signing out
+        st.session_state["cmp_source"] = SOURCES[0]
     left, right = st.columns(2)
-    source = left.radio("Source", SOURCES, horizontal=True, key="cmp_source",
-                        # Judge data hidden: put "Judges: the rounds those judges marked. " back to show it again.
-                        help="Rounds: whole rounds. Dancers: those dancers' results.")
+    source = left.radio("Source", sources, horizontal=True, key="cmp_source",
+                        help="Rounds: whole rounds. Dancers: those dancers' results."
+                             + (" Judges: the rounds those judges marked." if access is not None else ""))
+    if problem == "signed_out":
+        left.button("Sign in to compare judges", on_click=st.login,
+                    help="Judge data is private. Sign in with the Google account you were given access with.")
     scoring = right.radio("Scoring", list(SCORINGS), format_func=SCORINGS.get, horizontal=True, key="cmp_scoring",
                           help="Both datasets use the same scoring, so their charts share units.")
-    datasets = [compare_dataset(side, source, scoring) for side in "AB"]
+    datasets = [compare_dataset(side, source, scoring, access) for side in "AB"]
 
     ready = all(rows is not None and len(rows) for _, rows in datasets)
     person = PERSON_COLUMN.get(source)
