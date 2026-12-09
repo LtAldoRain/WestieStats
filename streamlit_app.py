@@ -344,6 +344,10 @@ def signed_in_sidebar():
         st.sidebar.button("Sign out", width="stretch", on_click=st.logout)
 
 
+ACCESS_CONTACT = ("To get access to judge results, contact westie.stats@gmail.com "
+                  "or the Westie Stats page on Facebook.")
+
+
 def judge_access():
     """viewer_access() for the judge pages: shows the sign-in button or the reason there's no access.
 
@@ -356,10 +360,11 @@ def judge_access():
     elif problem == "signed_out":
         st.info("Judge data is private. Sign in with the Google account you were given access with.")
         st.button("Sign in with Google", type="primary", on_click=st.login)
+        st.caption(ACCESS_CONTACT)
     elif problem == "unverified":
         st.warning("Google hasn't verified this account's email address, so it can't be given access.")
     elif problem == "not_listed":
-        st.warning(f"{viewer_email() or 'This account'} doesn't have access to judge data.")
+        st.warning(f"{viewer_email() or 'This account'} doesn't have access to judge data. {ACCESS_CONTACT}")
     return access
 
 
@@ -1767,6 +1772,7 @@ def compare_page():
     if problem == "signed_out":
         left.button("Sign in to compare judges", on_click=st.login,
                     help="Judge data is private. Sign in with the Google account you were given access with.")
+        left.caption(ACCESS_CONTACT)
     scoring = right.radio("Scoring", list(SCORINGS), format_func=SCORINGS.get, horizontal=True, key="cmp_scoring",
                           help="Both datasets use the same scoring, so their charts share units.")
     datasets = [compare_dataset(side, source, scoring, access) for side in "AB"]
