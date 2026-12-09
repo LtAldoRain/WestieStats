@@ -713,7 +713,9 @@ def callback_round(code, scoring, round_id, dancers):
 
 
 def placement_round(code, scoring, round_id, dancers):
-    admin = viewer_access()[0] == ALL_JUDGES   # only admins see per-judge sections
+    # Admins see every judge's rows in the Judges and Judge Pairs tables; signed-in viewers see only rows
+    # for their own judges; everyone else sees neither table
+    access = viewer_access()[0]
     stats = query(f"SELECT * FROM {t('round_rp')} WHERE full_code = $code", code=code).iloc[0]
     overall = query(f"SELECT AVG(mean) AS mean FROM {t('round_rp')} WHERE scoring = $s AND round_id = $r",
                     s=scoring, r=round_id).iloc[0]["mean"]
@@ -763,25 +765,30 @@ def placement_round(code, scoring, round_id, dancers):
         FROM {t("judge_rp")} r JOIN judges j USING (judge_id)
         WHERE r.full_code = $code ORDER BY r.mean
     """, code=code)
-    if admin:   # the full judges table: admins only
+    mine = judges if access in (None, ALL_JUDGES) else judges[judges.judge.map(same_name).isin(access)]
+    if access is not None and len(mine):   # admins: every judge; viewers: only their own judges
         st.markdown("**Judges**", help="One row per judge, closest to the results first. The stats are over that "
-                                       "judge's marks for every finalist.")
+                                       "judge's marks for every finalist."
+                                       + ("" if access == ALL_JUDGES else " Only your judges are shown."))
         st.caption(f"How far each judge's marks were from the results, in {units}. Lower means closer to the final result.")
-        show_table(judges)
+        show_table(mine)
     if len(judges):   # the chart: everyone
         st.markdown("**Each Judge's Mean Distance**",
                     help=f"Each judge's average distance from the results over every finalist, in {units}. "
                          "Shorter bars mean closer to the final result.")
         st.bar_chart(readable(judges), x="Judge", y="Mean", horizontal=True)
 
-    if admin:   # judge pairs: admins only
+    if access is not None:   # admins: every pair; viewers: only pairs with one of their judges
         pairs = query(f"""
             SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM {t("judge_pairs")} p
             JOIN judges a ON a.judge_id = p.judge_1_id JOIN judges b ON b.judge_id = p.judge_2_id
             WHERE p.full_code = $code ORDER BY p.mean
         """, code=code)
+        if access != ALL_JUDGES:
+            pairs = pairs[pairs.judge_1.map(same_name).isin(access) | pairs.judge_2.map(same_name).isin(access)]
         if len(pairs):
-            st.markdown("**Judge Pairs**", help="Every pair of judges in this round, closest first.")
+            st.markdown("**Judge Pairs**", help="Every pair of judges in this round, closest first."
+                                                + ("" if access == ALL_JUDGES else " Only pairs with your judges."))
             st.caption("How far apart each pair of judges' placements were. Lower means they agreed more.")
             show_table(pairs, help_text=PAIR_HELP)
 
