@@ -454,6 +454,8 @@ def judge_profile():
 
 def event_results():
     st.header("Event Results")
+    signed_in_sidebar()
+    admin = viewer_access()[0] == ALL_JUDGES   # only admins see per-judge sections
     events = query("""
         SELECT DISTINCT r.year, r.event_id, e.name FROM round_rp r
         JOIN events e USING (event_id) ORDER BY year DESC, name
@@ -486,20 +488,20 @@ def event_results():
                help_text={"Correct": "Yes marks, from all the judges, that went to dancers who advanced.",
                           "Total": "All the judges' yes marks in the round."})
 
-    # Judge data hidden: uncomment to show it again.
-    # codes = finals.full_code.tolist() + callbacks.full_code.tolist()
-    # code = st.selectbox("Judges in One Round", codes, index=None, placeholder="Pick a round…",
-    #                     help="Chart each judge in one round. RP/RW: each judge's average distance from the "
-    #                          "results (shorter bars are closer). YN: each judge's callback accuracy (longer bars "
-    #                          "agreed more with who advanced).")
-    # if code:
-    #     table, value = ("judge_yn", "percent_correct") if code.endswith("-YN") else (t("judge_rp"), "mean")
-    #     judges = query(f"""
-    #         SELECT j.name AS judge, r.{value}, r.size FROM {table} r
-    #         JOIN judges j USING (judge_id) WHERE r.full_code = $code ORDER BY r.{value}
-    #     """, code=code)
-    #     chart = readable(judges)
-    #     st.bar_chart(chart, x="Judge", y=chart.columns[1], horizontal=True)
+    if admin:   # judge names and per-judge stats: admins only
+        codes = finals.full_code.tolist() + callbacks.full_code.tolist()
+        code = st.selectbox("Judges in One Round", codes, index=None, placeholder="Pick a round…",
+                            help="Chart each judge in one round. RP/RW: each judge's average distance from the "
+                                 "results (shorter bars are closer). YN: each judge's callback accuracy (longer bars "
+                                 "agreed more with who advanced).")
+        if code:
+            table, value = ("judge_yn", "percent_correct") if code.endswith("-YN") else (t("judge_rp"), "mean")
+            judges = query(f"""
+                SELECT j.name AS judge, r.{value}, r.size FROM {table} r
+                JOIN judges j USING (judge_id) WHERE r.full_code = $code ORDER BY r.{value}
+            """, code=code)
+            chart = readable(judges)
+            st.bar_chart(chart, x="Judge", y=chart.columns[1], horizontal=True)
 
 
 def judge_pairs():
@@ -578,6 +580,7 @@ def judge_pairs():
 
 def round_summary():
     st.header("Round Summary")
+    signed_in_sidebar()
     rounds = query(f"""
         SELECT r.full_code, r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
                r.round_id, r.scoring
@@ -679,6 +682,7 @@ def raw_results_table(code):
 
 
 def callback_round(code, scoring, round_id, dancers):
+    admin = viewer_access()[0] == ALL_JUDGES   # only admins see per-judge sections
     stats = query("SELECT * FROM round_yn WHERE full_code = $code", code=code).iloc[0]
     overall = query("SELECT 100 * SUM(correct) / SUM(total) AS pct FROM round_yn WHERE round_id = $r",
                     r=round_id).iloc[0].pct
@@ -692,25 +696,28 @@ def callback_round(code, scoring, round_id, dancers):
                         f"The change is against the average of every round of this type ({overall:.1f}%).")
     cols[4].metric("Tier", "–" if pd.isna(stats.tier) else int(stats.tier), help=COLUMN_HELP["Tier"])
 
-    # Judge data hidden: uncomment to show it again.
-    # judges = query("""
-    #     SELECT j.name AS judge, r.correct, r.total, r.percent_correct FROM judge_yn r
-    #     JOIN judges j USING (judge_id) WHERE r.full_code = $code ORDER BY r.percent_correct DESC
-    # """, code=code)
-    # left, right = st.columns(2)
-    # left.markdown("**Judges**", help="Each judge's yes marks and how many went to dancers who advanced, "
-    #                                  "most accurate first.")
-    # with left:
-    #     show_table(judges, help_text={"Correct": "This judge's yes marks that went to dancers who advanced.",
-    #                                   "Total": "This judge's yes marks in the round.",
-    #                                   "Callback Accuracy": "Correct ÷ Total for this judge."})
-    st.markdown("**Dancers**", help="Every dancer in the round: who advanced first, then by yes votes.")
+    dancer_box = st.container()
+    if admin:   # judge names and per-judge stats: admins only
+        judges = query("""
+            SELECT j.name AS judge, r.correct, r.total, r.percent_correct FROM judge_yn r
+            JOIN judges j USING (judge_id) WHERE r.full_code = $code ORDER BY r.percent_correct DESC
+        """, code=code)
+        left, dancer_box = st.columns(2)
+        left.markdown("**Judges**", help="Each judge's yes marks and how many went to dancers who advanced, "
+                                         "most accurate first.")
+        with left:
+            show_table(judges, help_text={"Correct": "This judge's yes marks that went to dancers who advanced.",
+                                          "Total": "This judge's yes marks in the round.",
+                                          "Callback Accuracy": "Correct ÷ Total for this judge."})
+    dancer_box.markdown("**Dancers**", help="Every dancer in the round: who advanced first, then by yes votes.")
     table = dancers.assign(result=dancers.advanced.map({True: "Advanced", False: "Out"}))
     table = table.sort_values(["advanced", "yes_votes", "dancer"], ascending=[False, False, True])
-    show_table(table[["dancer", "dancer_role", "partner", "yes_votes", "result"]])
+    with dancer_box:
+        show_table(table[["dancer", "dancer_role", "partner", "yes_votes", "result"]])
 
 
 def placement_round(code, scoring, round_id, dancers):
+    admin = viewer_access()[0] == ALL_JUDGES   # only admins see per-judge sections
     stats = query(f"SELECT * FROM {t('round_rp')} WHERE full_code = $code", code=code).iloc[0]
     overall = query(f"SELECT AVG(mean) AS mean FROM {t('round_rp')} WHERE scoring = $s AND round_id = $r",
                     s=scoring, r=round_id).iloc[0]["mean"]
@@ -742,12 +749,6 @@ def placement_round(code, scoring, round_id, dancers):
         st.altair_chart(distance_chart(marks.distance, stats, scoring, as_percent=percent()), width="stretch")
         explain(DISTRIBUTION_EXPLAINED.format(unit=units))
 
-    # Judge data hidden: uncomment to show it again.
-    # judges = query(f"""
-    #     SELECT j.name AS judge, r.mean, r.median, r.q1, r.q3, r.q3 - r.q1 AS iqr, r.min, r.max
-    #     FROM {t("judge_rp")} r JOIN judges j USING (judge_id)
-    #     WHERE r.full_code = $code ORDER BY r.mean
-    # """, code=code)
     # One row per finalist entry: "Leader & Follower", or "Am & Pro" in pro-am divisions
     results = query(f"""
         SELECT placement, entry_no, concat_ws(' & ', dancer1, dancer2)
@@ -761,24 +762,29 @@ def placement_round(code, scoring, round_id, dancers):
                                     "marks for that entry were from its place.")
     st.caption(f"Mean, Min, Q1, Q3, Max and IQR: how far the judges' marks were from each result, in {units}.")
     show_table(results[["placement", "dancers", "mean", "min", "q1", "q3", "max", "iqr"]])
-    # Judge data hidden: uncomment to show it again.
-    # st.markdown("**Judges**", help="One row per judge, closest to the results first. The stats are over that "
-    #                                "judge's marks for every finalist.")
-    # st.caption(f"How far each judge's marks were from the results, in {units}. Lower means closer to the final result.")
-    # show_table(judges)
-    # if len(judges):
-    #     st.bar_chart(readable(judges), x="Judge", y="Mean", horizontal=True)
+    if admin:   # judge names and per-judge stats: admins only
+        judges = query(f"""
+            SELECT j.name AS judge, r.mean, r.median, r.q1, r.q3, r.q3 - r.q1 AS iqr, r.min, r.max
+            FROM {t("judge_rp")} r JOIN judges j USING (judge_id)
+            WHERE r.full_code = $code ORDER BY r.mean
+        """, code=code)
+        st.markdown("**Judges**", help="One row per judge, closest to the results first. The stats are over that "
+                                       "judge's marks for every finalist.")
+        st.caption(f"How far each judge's marks were from the results, in {units}. Lower means closer to the final result.")
+        show_table(judges)
+        if len(judges):
+            st.bar_chart(readable(judges), x="Judge", y="Mean", horizontal=True)
 
-    # Judge data hidden: uncomment to show it again.
-    # pairs = query(f"""
-    #     SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM {t("judge_pairs")} p
-    #     JOIN judges a ON a.judge_id = p.judge_1_id JOIN judges b ON b.judge_id = p.judge_2_id
-    #     WHERE p.full_code = $code ORDER BY p.mean
-    # """, code=code)
-    # if len(pairs):
-    #     st.markdown("**Judge Pairs**", help="Every pair of judges in this round, closest first.")
-    #     st.caption("How far apart each pair of judges' placements were. Lower means they agreed more.")
-    #     show_table(pairs, help_text=PAIR_HELP)
+    if admin:   # judge names and per-judge stats: admins only
+        pairs = query(f"""
+            SELECT a.name AS judge_1, b.name AS judge_2, p.mean, p.median, p.max FROM {t("judge_pairs")} p
+            JOIN judges a ON a.judge_id = p.judge_1_id JOIN judges b ON b.judge_id = p.judge_2_id
+            WHERE p.full_code = $code ORDER BY p.mean
+        """, code=code)
+        if len(pairs):
+            st.markdown("**Judge Pairs**", help="Every pair of judges in this round, closest first.")
+            st.caption("How far apart each pair of judges' placements were. Lower means they agreed more.")
+            show_table(pairs, help_text=PAIR_HELP)
 
 
 # Chart colors per theme: bars, curve, stat markers, label text, and datasets A and B on the Compare page
