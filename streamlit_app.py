@@ -230,7 +230,11 @@ LINK_COLUMN = st.column_config.LinkColumn(display_text=r"code=([^&]+)", help="Op
 
 def with_links(df, column="full_code"):
     """Turn a FullCode column into links to the Round summary page."""
-    return df.assign(**{column: df[column].map(round_link)}) if column in df.columns else df
+    if column not in df.columns:
+        return df
+    start = f"{app_url()}?page={quote(ROUND_PAGE)}&code="   # the same for every row, so work it out once
+    links = {code: start + quote(code) for code in df[column].dropna().unique() if isinstance(code, str)}
+    return df.assign(**{column: df[column].map(links)})
 
 
 # ---------------------------------------------------------------- pages
@@ -281,82 +285,148 @@ def overview():
     st.line_chart(readable(callbacks.assign(year=callbacks.year.astype(str))), x="Year", y="Callback Accuracy")
 
 
-# Judge data hidden: uncomment to show it again.
-# def judge_profile():
-#     st.header("Judge Profile")
-#     judges = query("""
-#         SELECT j.judge_id, j.name, COUNT(*) AS rounds
-#         FROM (SELECT judge_id FROM judge_rp UNION ALL SELECT judge_id FROM judge_yn)
-#         JOIN judges j USING (judge_id)
-#         WHERE NOT STARTS_WITH(j.name, 'JUDGE ')
-#         GROUP BY 1, 2 ORDER BY name
-#     """)
-#     choice = st.selectbox("Judge", judges.name, index=None, placeholder="Type a name…")
-#     if not choice:
-#         st.info("Pick a judge to see their record.")
-#         return
-#     judge_id = int(judges.loc[judges.name == choice, "judge_id"].iloc[0])
+# Judge pages: who may see which judges, from the app's secrets (see README.md). Example:
+#   [judge_access]
+#   admins = ["me@example.com"]                    # every judge
+#   [judge_access.viewers]
+#   "someone@example.com" = ["Jesse Lopez"]        # only these judges
+ALL_JUDGES = "all"
 
-#     finals = query(f"""
-#         SELECT r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
-#                r.scoring, r.mean, r.size, r.full_code
-#         FROM {t("judge_rp")} r {NAMES}
-#         WHERE r.judge_id = $judge ORDER BY r.year DESC, event
-#     """, judge=judge_id)
-#     callbacks = query(f"""
-#         SELECT r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
-#                r.correct, r.total, r.percent_correct, r.size, r.full_code
-#         FROM judge_yn r {NAMES}
-#         WHERE r.judge_id = $judge ORDER BY r.year DESC, event
-#     """, judge=judge_id)
-#     overall = query(f"""
-#         SELECT (SELECT AVG(mean) FROM {t("judge_rp")} WHERE scoring = 'RP') AS rp,
-#                (SELECT 100 * SUM(correct) / SUM(total) FROM judge_yn) AS yn
-#     """).iloc[0]
 
-#     rp = finals[finals.scoring == "RP"]
-#     cols = st.columns(4)
-#     cols[0].metric("Events Judged", pd.concat([finals, callbacks])[["event", "year"]].drop_duplicates().shape[0],
-#                    help="Events where they marked at least one round. Each year of an event counts once.")
-#     cols[1].metric("Rounds Judged", len(finals) + len(callbacks),
-#                    help="Every round they marked: RP, RW and YN.")
-#     if not rp.empty:
-#         gap = rp['mean'].mean() - overall.rp
-#         cols[2].metric("Avg Distance from Final", num(rp['mean'].mean()),
-#                        f"{'+' if gap >= 0 else '-'}{num(abs(gap))} vs all judges", delta_color="inverse",
-#                        help=f"Average gap between this judge's placement and the final placement, in {unit('RP')}, "
-#                             "over their RP rounds. Lower is closer. The change compares them with the average of "
-#                             "every judge's RP rounds; green means closer than average.")
-#     if callbacks.total.sum():
-#         pct = 100 * callbacks.correct.sum() / callbacks.total.sum()
-#         cols[3].metric("Callback Accuracy", f"{pct:.1f}%", f"{pct - overall.yn:+.1f} vs all judges",
-#                        help="Share of this judge's yes marks, over all their YN rounds, that went to dancers "
-#                             "who advanced. The change compares them with every judge's marks together.")
+def same_name(name):
+    """Judge names compared without case or extra spaces: 'Jesse  lopez' matches 'JESSE LOPEZ'."""
+    return " ".join(str(name).split()).lower()
 
-#     left, right = st.columns(2)
-#     if not rp.empty:
-#         trend = rp.groupby("year", as_index=False)["mean"].mean()
-#         left.subheader("Distance from Final, by Year",
-#                        help=f"Their average distance from the final placement in each year's RP rounds, in "
-#                             f"{unit('RP')}. Lower is closer.")
-#         left.line_chart(trend.assign(year=trend.year.astype(str)).rename(columns={"year": "Year", "mean": "Avg Distance"}),
-#                         x="Year", y="Avg Distance")
-#     if not callbacks.empty:
-#         trend = callbacks.groupby("year", as_index=False)[["correct", "total"]].sum()
-#         trend["percent_correct"] = 100 * trend.correct / trend.total
-#         right.subheader("Callback Accuracy, by Year",
-#                         help="The share of their yes marks each year that went to dancers who advanced.")
-#         right.line_chart(readable(trend.assign(year=trend.year.astype(str))), x="Year", y="Callback Accuracy")
 
-#     st.subheader("Finals", help="Every RP and RW round they marked, newest first.")
-#     show_table(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"])
-#                .rename(columns={"mean": "avg_distance"}))
-#     st.subheader("Callback Rounds", help="Every YN round they marked, newest first.")
-#     show_table(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
-#                help_text={"Correct": "Their yes marks that went to dancers who advanced.",
-#                           "Total": "Their yes marks in the round.",
-#                           "Callback Accuracy": "Correct ÷ Total: the share of their yes marks that went to "
-#                                                "dancers who advanced."})
+def auth_ready():
+    """True if Google sign-in is set up in the secrets ([auth])."""
+    try:
+        return "auth" in st.secrets
+    except Exception:   # no secrets file at all
+        return False
+
+
+def judge_access():
+    """Which judges the signed-in viewer may see: ALL_JUDGES, a set of names (see same_name), or None.
+
+    Shows the sign-in button or the reason for no access itself. Nothing about the judges is read
+    before this returns.
+    """
+    if not auth_ready():
+        st.info("This page is private, and sign-in hasn't been set up for it yet.")
+        return None
+    if not st.user.is_logged_in:
+        st.info("Judge data is private. Sign in with the Google account you were given access with.")
+        st.button("Sign in with Google", type="primary", on_click=st.login)
+        return None
+    email = str(st.user.get("email") or "").strip().lower()
+    st.sidebar.caption(f"Signed in as {email or 'an account with no email'}")
+    st.sidebar.button("Sign out", width="stretch", on_click=st.logout)
+    if st.user.get("email_verified") is False:
+        st.warning("Google hasn't verified this account's email address, so it can't be given access.")
+        return None
+    try:
+        settings = st.secrets.get("judge_access", {})
+        admins = {str(e).strip().lower() for e in settings.get("admins", [])}
+        viewers = {str(e).strip().lower(): judges for e, judges in settings.get("viewers", {}).items()}
+    except Exception:
+        admins, viewers = set(), {}
+    if email and email in admins:
+        return ALL_JUDGES
+    names = viewers.get(email) if email else None
+    if not names:
+        st.warning(f"{email or 'This account'} doesn't have access to judge data.")
+        return None
+    return {same_name(n) for n in ([names] if isinstance(names, str) else names)}
+
+
+def allowed(judges, access):
+    """Only the rows of a judges table (with a name column) that the viewer may see."""
+    return judges if access == ALL_JUDGES else judges[judges.name.map(same_name).isin(access)]
+
+
+def judge_profile():
+    st.header("Judge Profile")
+    access = judge_access()
+    if access is None:
+        return
+    judges = allowed(query("""
+        SELECT j.judge_id, j.name, COUNT(*) AS rounds
+        FROM (SELECT judge_id FROM judge_rp UNION ALL SELECT judge_id FROM judge_yn)
+        JOIN judges j USING (judge_id)
+        WHERE NOT STARTS_WITH(j.name, 'JUDGE ')
+        GROUP BY 1, 2 ORDER BY name
+    """), access)
+    if judges.empty:
+        st.warning("None of the judges on your access list have results yet. Check the names are spelled "
+                   "as they are on the results sheets.")
+        return
+    choice = st.selectbox("Judge", judges.name, index=None, placeholder="Type a name…")
+    if not choice:
+        st.info("Pick a judge to see their record.")
+        return
+    judge_id = int(judges.loc[judges.name == choice, "judge_id"].iloc[0])
+
+    finals = query(f"""
+        SELECT r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
+               r.scoring, r.mean, r.size, r.full_code
+        FROM {t("judge_rp")} r {NAMES}
+        WHERE r.judge_id = $judge ORDER BY r.year DESC, event
+    """, judge=judge_id)
+    callbacks = query(f"""
+        SELECT r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
+               r.correct, r.total, r.percent_correct, r.size, r.full_code
+        FROM judge_yn r {NAMES}
+        WHERE r.judge_id = $judge ORDER BY r.year DESC, event
+    """, judge=judge_id)
+    overall = query(f"""
+        SELECT (SELECT AVG(mean) FROM {t("judge_rp")} WHERE scoring = 'RP') AS rp,
+               (SELECT 100 * SUM(correct) / SUM(total) FROM judge_yn) AS yn
+    """).iloc[0]
+
+    rp = finals[finals.scoring == "RP"]
+    cols = st.columns(4)
+    cols[0].metric("Events Judged", pd.concat([finals, callbacks])[["event", "year"]].drop_duplicates().shape[0],
+                   help="Events where they marked at least one round. Each year of an event counts once.")
+    cols[1].metric("Rounds Judged", len(finals) + len(callbacks),
+                   help="Every round they marked: RP, RW and YN.")
+    if not rp.empty:
+        gap = rp['mean'].mean() - overall.rp
+        cols[2].metric("Avg Distance from Final", num(rp['mean'].mean()),
+                       f"{'+' if gap >= 0 else '-'}{num(abs(gap))} vs all judges", delta_color="inverse",
+                       help=f"Average gap between this judge's placement and the final placement, in {unit('RP')}, "
+                            "over their RP rounds. Lower is closer. The change compares them with the average of "
+                            "every judge's RP rounds; green means closer than average.")
+    if callbacks.total.sum():
+        pct = 100 * callbacks.correct.sum() / callbacks.total.sum()
+        cols[3].metric("Callback Accuracy", f"{pct:.1f}%", f"{pct - overall.yn:+.1f} vs all judges",
+                       help="Share of this judge's yes marks, over all their YN rounds, that went to dancers "
+                            "who advanced. The change compares them with every judge's marks together.")
+
+    left, right = st.columns(2)
+    if not rp.empty:
+        trend = rp.groupby("year", as_index=False)["mean"].mean()
+        left.subheader("Distance from Final, by Year",
+                       help=f"Their average distance from the final placement in each year's RP rounds, in "
+                            f"{unit('RP')}. Lower is closer.")
+        left.line_chart(trend.assign(year=trend.year.astype(str)).rename(columns={"year": "Year", "mean": "Avg Distance"}),
+                        x="Year", y="Avg Distance")
+    if not callbacks.empty:
+        trend = callbacks.groupby("year", as_index=False)[["correct", "total"]].sum()
+        trend["percent_correct"] = 100 * trend.correct / trend.total
+        right.subheader("Callback Accuracy, by Year",
+                        help="The share of their yes marks each year that went to dancers who advanced.")
+        right.line_chart(readable(trend.assign(year=trend.year.astype(str))), x="Year", y="Callback Accuracy")
+
+    st.subheader("Finals", help="Every RP and RW round they marked, newest first.")
+    show_table(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"])
+               .rename(columns={"mean": "avg_distance"}))
+    st.subheader("Callback Rounds", help="Every YN round they marked, newest first.")
+    show_table(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
+               help_text={"Correct": "Their yes marks that went to dancers who advanced.",
+                          "Total": "Their yes marks in the round.",
+                          "Callback Accuracy": "Correct ÷ Total: the share of their yes marks that went to "
+                                               "dancers who advanced."})
 
 
 def event_results():
@@ -409,63 +479,78 @@ def event_results():
     #     st.bar_chart(chart, x="Judge", y=chart.columns[1], horizontal=True)
 
 
-# Judge data hidden: uncomment to show it again.
-# def judge_pairs():
-#     st.header("Judge Pairs")
-#     st.caption("How far apart two judges' placements were in the finals they judged together. Lower means they agreed more.")
-#     judges = query("""
-#         SELECT j.judge_id, j.name FROM judges j
-#         WHERE judge_id IN (SELECT judge_1_id FROM judge_pairs UNION DISTINCT SELECT judge_2_id FROM judge_pairs)
-#           AND NOT STARTS_WITH(j.name, 'JUDGE ')
-#         ORDER BY name
-#     """)
-#     left, right = st.columns(2)
-#     first = left.selectbox("Judge", judges.name, index=None, placeholder="Type a name…")
-#     second = right.selectbox("Compared With (Optional)", judges.name, index=None, placeholder="Anyone")
-#     if not first:
-#         st.info("Pick a judge.")
-#         return
-#     a = int(judges.loc[judges.name == first, "judge_id"].iloc[0])
+def judge_pairs():
+    st.header("Judge Pairs")
+    st.caption("How far apart two judges' placements were in the finals they judged together. Lower means they agreed more.")
+    access = judge_access()
+    if access is None:
+        return
+    judges = query("""
+        SELECT j.judge_id, j.name FROM judges j
+        WHERE judge_id IN (SELECT judge_1_id FROM judge_pairs UNION DISTINCT SELECT judge_2_id FROM judge_pairs)
+          AND NOT STARTS_WITH(j.name, 'JUDGE ')
+        ORDER BY name
+    """)
+    left, right = st.columns(2)
+    mine = allowed(judges, access)
+    if mine.empty:
+        st.warning("None of the judges on your access list have judged a final with another judge yet.")
+        return
+    first = left.selectbox("Judge", mine.name, index=None if len(mine) > 1 else 0, placeholder="Type a name…")
+    if not first:
+        right.selectbox("Compared With (Optional)", [], index=None, placeholder="Pick a judge first", disabled=True)
+        st.info("Pick a judge.")
+        return
+    a = int(judges.loc[judges.name == first, "judge_id"].iloc[0])
+    # Only the judges who judged a final with the first one
+    partners = query("""
+        SELECT DISTINCT j.name FROM judge_pairs p
+        JOIN judges j ON j.judge_id = IF(p.judge_1_id = $a, p.judge_2_id, p.judge_1_id)
+        WHERE $a IN (p.judge_1_id, p.judge_2_id) AND NOT STARTS_WITH(j.name, 'JUDGE ')
+        ORDER BY j.name
+    """, a=a).name
+    second = right.selectbox("Compared With (Optional)", partners, index=None, placeholder="Anyone",
+                             help="Judges who judged at least one final with the first judge.")
 
-#     if second:
-#         b = int(judges.loc[judges.name == second, "judge_id"].iloc[0])
-#         rows = query(f"""
-#             SELECT p.year, e.name AS event, p.full_code, p.size, p.mean, p.median, p.max
-#             FROM {t("judge_pairs")} p LEFT JOIN events e USING (event_id)
-#             WHERE p.judge_1_id = LEAST($a, $b) AND p.judge_2_id = GREATEST($a, $b)
-#             ORDER BY p.year DESC
-#         """, a=a, b=b)
-#         if rows.empty:
-#             st.warning("These two haven't judged a final together.")
-#             return
-#         st.metric("Finals Together", len(rows), help="Finals both judges marked.")
-#         st.metric("Average Distance", num(rows['mean'].mean()),
-#                   help="Average of the Mean distance between their placements over those finals, in "
-#                        f"{unit('RP')} for RP finals. 0 would mean they placed every couple the same.")
-#         show_table(rows, help_text=PAIR_HELP)
-#         return
+    if second:
+        b = int(judges.loc[judges.name == second, "judge_id"].iloc[0])
+        rows = query(f"""
+            SELECT p.year, e.name AS event, p.full_code, p.size, p.mean, p.median, p.max
+            FROM {t("judge_pairs")} p LEFT JOIN events e USING (event_id)
+            WHERE p.judge_1_id = LEAST($a, $b) AND p.judge_2_id = GREATEST($a, $b)
+            ORDER BY p.year DESC
+        """, a=a, b=b)
+        if rows.empty:
+            st.warning("These two haven't judged a final together.")
+            return
+        st.metric("Finals Together", len(rows), help="Finals both judges marked.")
+        st.metric("Average Distance", num(rows['mean'].mean()),
+                  help="Average of the Mean distance between their placements over those finals, in "
+                       f"{unit('RP')} for RP finals. 0 would mean they placed every couple the same.")
+        show_table(rows, help_text=PAIR_HELP)
+        return
 
-#     minimum = st.slider("Minimum Finals Judged Together", 1, 20, 3,
-#                         help="Only list judges who judged at least this many finals with this judge.")
-#     similar = query(f"""
-#         SELECT j.name AS judge, COUNT(*) AS finals, ROUND(AVG(p.mean), 2) AS avg_distance
-#         FROM {t("judge_pairs")} p
-#         JOIN judges j ON j.judge_id = IF(p.judge_1_id = $a, p.judge_2_id, p.judge_1_id)
-#         WHERE $a IN (p.judge_1_id, p.judge_2_id) AND NOT STARTS_WITH(j.name, 'JUDGE ')
-#         GROUP BY judge HAVING finals >= $minimum ORDER BY avg_distance
-#     """, a=a, minimum=minimum)
-#     if similar.empty:
-#         st.warning("No judges meet that minimum.")
-#         return
-#     left, right = st.columns(2)
-#     with left:
-#         st.subheader("Agreed with Most", help="The 10 judges with the lowest average distance from this "
-#                                                "judge's placements.")
-#         show_table(similar.head(10), help_text=PAIR_HELP)
-#     with right:
-#         st.subheader("Agreed with Least", help="The 10 judges with the highest average distance from this "
-#                                                 "judge's placements.")
-#         show_table(similar.tail(10).iloc[::-1], help_text=PAIR_HELP)
+    minimum = st.slider("Minimum Finals Judged Together", 1, 20, 3,
+                        help="Only list judges who judged at least this many finals with this judge.")
+    similar = query(f"""
+        SELECT j.name AS judge, COUNT(*) AS finals, ROUND(AVG(p.mean), 2) AS avg_distance
+        FROM {t("judge_pairs")} p
+        JOIN judges j ON j.judge_id = IF(p.judge_1_id = $a, p.judge_2_id, p.judge_1_id)
+        WHERE $a IN (p.judge_1_id, p.judge_2_id) AND NOT STARTS_WITH(j.name, 'JUDGE ')
+        GROUP BY judge HAVING finals >= $minimum ORDER BY avg_distance
+    """, a=a, minimum=minimum)
+    if similar.empty:
+        st.warning("No judges meet that minimum.")
+        return
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Agreed with Most", help="The 10 judges with the lowest average distance from this "
+                                               "judge's placements.")
+        show_table(similar.head(10), help_text=PAIR_HELP)
+    with right:
+        st.subheader("Agreed with Least", help="The 10 judges with the highest average distance from this "
+                                                "judge's placements.")
+        show_table(similar.tail(10).iloc[::-1], help_text=PAIR_HELP)
 
 
 def round_summary():
@@ -723,8 +808,14 @@ def distribution(d, scoring, top_value, whole=None):
         # negative, so the kernel is reflected at 0 to keep the curve from leaking below it.
         bandwidth = max(1.06 * d.std(ddof=1) * n ** -0.2 if n > 1 else 0, bandwidth_floor)
         xs = np.linspace(0, top_value * 1.05, 200)
-        kernel = lambda centers: np.exp(-0.5 * ((xs[:, None] - centers[None, :]) / bandwidth) ** 2).sum(axis=1)
-        density = (kernel(d.values) + kernel(-d.values)) / (n * bandwidth * np.sqrt(2 * np.pi)) * bin_width * 100
+        # Many values (every dancer's results): group them into 2,000 narrow bins first. The curve looks
+        # the same and takes milliseconds instead of seconds.
+        centers, weights = d.values.astype(float), np.ones(n)
+        if n > 5000:
+            weights, fine = np.histogram(centers, bins=2000)
+            centers, weights = ((fine[:-1] + fine[1:]) / 2)[weights > 0], weights[weights > 0]
+        kernel = lambda c: (np.exp(-0.5 * ((xs[:, None] - c[None, :]) / bandwidth) ** 2) * weights).sum(axis=1)
+        density = (kernel(centers) + kernel(-centers)) / (n * bandwidth * np.sqrt(2 * np.pi)) * bin_width * 100
         curve = pd.DataFrame({"distance": xs, "percent": density})
     return bars, curve
 
@@ -1328,8 +1419,9 @@ def compare_rows(source, scoring, people):
                    r.advanced, r.num_judges, r.yes_votes, r.size, r.entry_no,
                    r.mean, r.min, r.q1, r.q3, r.max, r.median
             FROM {t("dancer_rounds")} r {NAMES}
-            WHERE r.dancer_key IN (SELECT UNNEST($people)) AND r.scoring = $scoring {order}
-        """, people=people, scoring=scoring)
+            WHERE r.scoring = $scoring {"" if people is None else "AND r.dancer_key IN (SELECT UNNEST($people))"}
+            {order}
+        """, scoring=scoring, **({} if people is None else {"people": people}))
         names = {key: label.rsplit("  (", 1)[0] for label, key in compare_people("Dancers").items()}
         rows["name"] = rows.dancer_key.map(names)
         rows["result"] = rows.advanced.map({True: "Advanced", False: "Out"})
@@ -1352,11 +1444,14 @@ def compare_dataset(side, source, scoring):
         people = ()
         if source != "Rounds":
             options = compare_people(source)
-            picked = st.multiselect(source, list(options), key=f"cmp_{side}_{source}_people", placeholder="Type names…")
-            if not picked:
+            everyone = source == "Dancers"   # like Rounds: no names picked means every dancer
+            picked = st.multiselect(source, list(options), key=f"cmp_{side}_{source}_people",
+                                    placeholder="All dancers (type names to narrow)" if everyone else "Type names…",
+                                    help="Leave empty for every dancer's results." if everyone else None)
+            if not picked and not everyone:
                 st.info(f"Pick one or more {source.lower()} for {name}.")
                 return name, None
-            people = tuple(options[p] for p in picked)
+            people = tuple(options[p] for p in picked) or None
         rows = compare_rows(source, scoring, people)
         parts = [(c if c != "dancer_role" or source == "Dancers" else "role", label) for c, label in CODE_PARTS]
         table = rows[code_filters(rows, parts, f"cmp_{side}_{source}_{scoring}")]
@@ -1417,11 +1512,12 @@ def compare_distances(source, rows):
     placed = rows[rows.entry_no.notna() & rows.placement.notna()]
     if placed.empty:
         return pd.Series(dtype=float)
-    entries = tuple(sorted(set(placed.full_code + "#" + placed.entry_no.astype(int).astype(str))))
-    return query(f"""
-        SELECT distance FROM {t("judge_marks")}
-        WHERE CONCAT(full_code, '#', CAST(entry_no AS STRING)) IN (SELECT UNNEST($entries)) AND distance IS NOT NULL
-    """, entries=entries).distance
+    entries = placed[["full_code", "entry_no"]].astype({"entry_no": int}).drop_duplicates()
+    marks = query(f"""
+        SELECT full_code, entry_no, distance FROM {t("judge_marks")}
+        WHERE full_code IN (SELECT UNNEST($codes)) AND distance IS NOT NULL
+    """, codes=tuple(sorted(set(entries.full_code))))
+    return marks.astype({"entry_no": int}).merge(entries, on=["full_code", "entry_no"]).distance
 
 
 def summary(values):
@@ -1643,11 +1739,9 @@ def compare_page():
     compare_results(source, scoring, result["datasets"])
 
 
-# Judge data hidden: put "Judge Profile": judge_profile and "Judge Pairs": judge_pairs back to show it again.
-# PAGES = {"Overview": overview, "Judge Profile": judge_profile, "Event Results": event_results,
-#          ROUND_PAGE: round_summary, "Judge Pairs": judge_pairs, "Dancer Stats": dancer_stats,
-#          COMPARE_PAGE: compare_page}
-PAGES = {"Overview": overview, "Event Results": event_results, ROUND_PAGE: round_summary, "Dancer Stats": dancer_stats,
+# The judge pages ask viewers to sign in, and show only the judges each one may see (judge_access).
+PAGES = {"Overview": overview, "Judge Profile": judge_profile, "Event Results": event_results, ROUND_PAGE: round_summary,
+         "Judge Pairs": judge_pairs, "Dancer Stats": dancer_stats,
          COMPARE_PAGE: compare_page}
 st.sidebar.title("WCS Judging Results")
 # Links can open a page directly: ?page=Round+Summary&code=... (any capitalization)

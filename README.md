@@ -18,6 +18,28 @@ fast BigQuery Storage Read API for the copy (about 15 seconds instead of over a 
 
 Never commit a key file or `secrets.toml`.
 
+## Judge pages: Google sign-in
+
+Judge data is private. Judge Profile and Judge Pairs ask viewers to sign in with Google, and
+show nothing until they do. Admins see every judge. Each viewer sees only the judges listed for
+their email: those judges' profiles and pairs, including the names of the judges they were paired
+with. Everyone else sees "doesn't have access". The emails live only in the secrets, never in
+this repository.
+
+1. In Google Cloud (project `event-results-prod`), open APIs & Services → OAuth consent screen
+   and set it up (External, with your email as support contact). Then Credentials → Create
+   credentials → OAuth client ID → Web application, with these authorized redirect URIs:
+   `https://westiestats.streamlit.app/oauth2callback` and, for running locally,
+   `http://localhost:8501/oauth2callback`.
+2. Add `[auth]` to the secrets with that client's ID and secret, the redirect URI, a long random
+   `cookie_secret`, and Google's `server_metadata_url`. On Streamlit Cloud that's Settings →
+   Secrets; locally `.streamlit/secrets.toml` (use the localhost redirect URI there).
+3. Add `[judge_access]`: `admins` is a list of emails, and `[judge_access.viewers]` maps each
+   email to the judges it may see. See `.streamlit/secrets.toml.example`.
+
+Without `[auth]` the judge pages stay locked for everyone. Editing `[judge_access]` changes who
+sees what without a redeploy (a viewer may need to reload the page).
+
 ## Run it on your own machine
 
 ```
