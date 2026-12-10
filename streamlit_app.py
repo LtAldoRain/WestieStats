@@ -267,12 +267,12 @@ def overview():
     left, right = st.columns(2)
     chart = readable(by_year.assign(year=by_year.year.astype(str)))
     left.subheader("Events per Year", help="Events with at least one RP final that year.")
-    left.bar_chart(chart, x="Year", y="Events")
+    vbar_chart(left, chart, "Year", "Events")
     right.subheader("Average Judge Distance from Final Placement" + (" (% of Entries)" if percent() else ""),
                     help="For every RP round that year: the average distance between each judge's placement "
                          f"and the final placement, in {unit('RP')}. The line is the average over those rounds.")
     right.caption("Lower means the judges agreed more with the final results.")
-    right.line_chart(chart, x="Year", y="Avg Distance")
+    line_chart(right, chart, "Year", "Avg Distance")
 
     callbacks = query("""
         SELECT year, ROUND(100 * SUM(correct) / SUM(total), 1) AS percent_correct
@@ -282,7 +282,7 @@ def overview():
                  help="All the yes marks given in YN rounds that year, and the share of them that went to "
                       "dancers who advanced.")
     st.caption("Share of judges' yes marks given to dancers who advanced.")
-    st.line_chart(readable(callbacks.assign(year=callbacks.year.astype(str))), x="Year", y="Callback Accuracy")
+    line_chart(st, readable(callbacks.assign(year=callbacks.year.astype(str))), "Year", "Callback Accuracy")
 
 
 # Judge pages: who may see which judges, from the app's secrets (see README.md). Example:
@@ -397,7 +397,7 @@ def judge_profile():
 
     finals = query(f"""
         SELECT r.year, e.name AS event, r.comp_type, d.code AS division, r.role, ro.name AS round,
-               r.scoring, r.mean, r.size, r.full_code
+               r.scoring, r.size, r.mean, r.q1, r.q3, r.q3 - r.q1 AS iqr, r.min, r.max, r.full_code
         FROM {t("judge_rp")} r {NAMES}
         WHERE r.judge_id = $judge ORDER BY r.year DESC, event
     """, judge=judge_id)
@@ -437,18 +437,18 @@ def judge_profile():
         left.subheader("Distance from Final, by Year",
                        help=f"Their average distance from the final placement in each year's RP rounds, in "
                             f"{unit('RP')}. Lower is closer.")
-        left.line_chart(trend.assign(year=trend.year.astype(str)).rename(columns={"year": "Year", "mean": "Avg Distance"}),
-                        x="Year", y="Avg Distance")
+        line_chart(left, trend.assign(year=trend.year.astype(str)).rename(columns={"year": "Year", "mean": "Avg Distance"}),
+                   "Year", "Avg Distance")
     if not callbacks.empty:
         trend = callbacks.groupby("year", as_index=False)[["correct", "total"]].sum()
         trend["percent_correct"] = 100 * trend.correct / trend.total
         right.subheader("Callback Accuracy, by Year",
                         help="The share of their yes marks each year that went to dancers who advanced.")
-        right.line_chart(readable(trend.assign(year=trend.year.astype(str))), x="Year", y="Callback Accuracy")
+        line_chart(right, readable(trend.assign(year=trend.year.astype(str))), "Year", "Callback Accuracy")
 
-    st.subheader("Finals", help="Every RP and RW round they marked, newest first.")
-    show_table(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"])
-               .rename(columns={"mean": "avg_distance"}))
+    st.subheader("Finals", help="Every RP and RW round they marked, newest first, with their distance from the "
+                                "final result over that round's finalists: the mean, quartiles and range.")
+    show_table(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]))
     st.subheader("Callback Rounds", help="Every YN round they marked, newest first.")
     show_table(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
                help_text={"Correct": "Their yes marks that went to dancers who advanced.",
@@ -505,7 +505,7 @@ def event_results():
             JOIN judges j USING (judge_id) WHERE r.full_code = $code ORDER BY r.{value}
         """, code=code)
         chart = readable(judges)
-        st.bar_chart(chart, x="Judge", y=chart.columns[1], horizontal=True)
+        hbar_chart(st, chart, "Judge", chart.columns[1])
 
 
 def judge_pairs():
@@ -781,7 +781,7 @@ def placement_round(code, scoring, round_id, dancers):
         st.markdown("**Each Judge's Mean Distance**",
                     help=f"Each judge's average distance from the results over every finalist, in {units}. "
                          "Shorter bars mean closer to the final result.")
-        st.bar_chart(readable(judges), x="Judge", y="Mean", horizontal=True)
+        hbar_chart(st, readable(judges), "Judge", "Mean")
 
     if access is not None:   # admins: every pair; viewers: only pairs with one of their judges
         pairs = query(f"""
@@ -858,6 +858,32 @@ def distribution(d, scoring, top_value, whole=None):
         density = (kernel(centers) + kernel(-centers)) / (n * bandwidth * np.sqrt(2 * np.pi)) * bin_width * 100
         curve = pd.DataFrame({"distance": xs, "percent": density})
     return bars, curve
+
+
+def line_chart(where, df, x, y):
+    """A line over the years, like st.line_chart but fixed in place: no zoom or pan, so on a phone a
+    swipe across the chart scrolls the page instead of moving the chart."""
+    chart = alt.Chart(df).mark_line(point=True, strokeWidth=2).encode(
+        x=alt.X(field=x, type="ordinal", axis=alt.Axis(labelAngle=0)), y=alt.Y(field=y, type="quantitative"),
+        tooltip=[alt.Tooltip(field=x, type="ordinal"), alt.Tooltip(field=y, type="quantitative", format=",.2f")])
+    where.altair_chart(chart, width="stretch")
+
+
+def hbar_chart(where, df, x, y):
+    """Horizontal bars in the table's order, like st.bar_chart(horizontal=True) but with no zoom or pan."""
+    chart = alt.Chart(df).mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4).encode(
+        y=alt.Y(field=x, type="nominal", sort=None, title=None, axis=alt.Axis(labelLimit=150, labelOverlap=False)),
+        x=alt.X(field=y, type="quantitative"),
+        tooltip=[alt.Tooltip(field=x, type="nominal"), alt.Tooltip(field=y, type="quantitative", format=",.2f")])
+    where.altair_chart(chart.properties(height=alt.Step(30)), width="stretch")   # a 30px row per bar: every name shows
+
+
+def vbar_chart(where, df, x, y):
+    """Vertical bars over the years, like st.bar_chart but with no zoom or pan."""
+    chart = alt.Chart(df).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+        x=alt.X(field=x, type="ordinal", axis=alt.Axis(labelAngle=0)), y=alt.Y(field=y, type="quantitative"),
+        tooltip=[alt.Tooltip(field=x, type="ordinal"), alt.Tooltip(field=y, type="quantitative", format=",")])
+    where.altair_chart(chart, width="stretch")
 
 
 def distance_chart(distances, stats, scoring, x_max=None, y_max=None, x_title=None, y_title=None,
