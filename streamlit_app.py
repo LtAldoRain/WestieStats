@@ -14,7 +14,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from html import escape
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import altair as alt
 import duckdb
@@ -680,7 +680,7 @@ def raw_results_table(code):
     st.markdown("**Raw Results**", help="Straight from the results sheet. Nothing here is calculated.")
     st.caption("The round as the results sheet showed it, with every original column. "
                "Columns named after judges hold their marks.")
-    st.dataframe(styled(grid), hide_index=True, width="stretch", column_config=raw_columns)
+    render_table(grid, raw_columns)
     st.download_button("Download the raw results as CSV", grid.to_csv(index=False).encode("utf-8"),
                        file_name=f"{code}.csv", mime="text/csv", key="raw_csv")
 
@@ -1176,6 +1176,97 @@ def display_settings():
     st.html(f"<style>{' '.join(css)}</style>")
 
 
+# ---------------------------------------------------------------- tables
+
+# On phones, Streamlit's table (a drawn canvas) garbles while swiping sideways: columns redraw out of
+# order and headers drift from their columns. Phones get a plain HTML table instead, which scrolls like
+# the rest of the page. Phones lose sorting and the table toolbar; computers keep st.dataframe.
+PHONE_AGENT = re.compile(r"Mobi|Android|iPhone|iPod", re.IGNORECASE)
+PHONE_MAX_ROWS = 1000   # more than this would make the page slow on a phone
+
+
+def on_phone():
+    """True on a phone (by its browser's User-Agent), or with ?phone=1 in the address for testing.
+
+    Off switch: phone_tables = false at the top of the app's secrets gives phones st.dataframe again.
+    """
+    try:
+        if st.secrets.get("phone_tables", True) is False:
+            return False
+    except Exception:   # no secrets file at all
+        pass
+    if st.query_params.get("phone") == "1":
+        return True
+    try:
+        return bool(PHONE_AGENT.search(st.context.headers.get("User-Agent") or ""))
+    except Exception:
+        return False
+
+
+def cell_html(value, config):
+    """One cell as HTML, formatted the way the column's st.column_config would show it."""
+    if value is None or (isinstance(value, float) and np.isnan(value)) or value is pd.NA or value is pd.NaT:
+        return ""
+    kind = (config or {}).get("type_config", {})
+    if kind.get("type") == "link" and isinstance(value, str):
+        text = value
+        if kind.get("display_text"):
+            found = re.search(kind["display_text"], value)
+            if found and found.groups():
+                text = unquote(found.group(1))
+        return f'<a href="{escape(value, quote=True)}" target="_self">{escape(text)}</a>'
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+        if kind.get("format"):
+            try:
+                return escape(kind["format"] % value)
+            except (TypeError, ValueError):
+                pass
+        if float(value).is_integer():
+            return str(int(value))
+        return f"{value:.2f}"
+    return escape(str(value))
+
+
+def phone_table(df, column_config=None):
+    """A plain HTML table: scrolls natively in both directions, with the header kept in view."""
+    config = column_config or {}
+    shown = df.head(PHONE_MAX_ROWS)
+    dark = theme_type() == "dark"
+    head_bg, head_fg, line = ("#262730", "#fafafa", "#3a3c48") if dark else ("#f0f2f6", "#31333f", "#e1e4ea")
+    colors = table_colors()
+    numeric = {c: pd.api.types.is_numeric_dtype(shown[c]) for c in shown.columns}
+    header = "".join(f'<th title="{escape(str((config.get(c) or {}).get("help") or ""), quote=True)}"'
+                     f'{" class=num" if numeric[c] else ""}>{escape(str(c).strip())}</th>' for c in shown.columns)
+    rows = []
+    for i, values in enumerate(shown.itertuples(index=False, name=None)):
+        style = ""
+        if colors:
+            background, stripe, text = colors
+            style = f' style="background:{stripe if i % 2 else background};color:{text}"'
+        cells = "".join(f'<td{" class=num" if numeric[c] else ""}>{cell_html(v, config.get(c))}</td>'
+                        for c, v in zip(shown.columns, values))
+        rows.append(f"<tr{style}>{cells}</tr>")
+    note = (f'<p class="phone-note">Showing the first {PHONE_MAX_ROWS:,} of {len(df):,} rows.</p>'
+            if len(df) > PHONE_MAX_ROWS else "")
+    st.html(f"""<style>
+.phone-table {{ max-height: 26rem; overflow: auto; border: 1px solid {line}; border-radius: 0.5rem; }}
+.phone-table table {{ border-collapse: separate; border-spacing: 0; font-size: 0.8rem; width: 100%; }}
+.phone-table th {{ position: sticky; top: 0; background: {head_bg}; color: {head_fg}; font-weight: 600; z-index: 1; }}
+.phone-table th, .phone-table td {{ padding: 0.35rem 0.6rem; white-space: nowrap; text-align: left;
+  border-bottom: 1px solid {line}; }}
+.phone-table .num {{ text-align: right; }}
+.phone-note {{ font-size: 0.75rem; opacity: 0.7; margin: 0.25rem 0 0; }}
+</style><div class="phone-table"><table><thead><tr>{header}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>{note}""")
+
+
+def render_table(df, column_config=None):
+    """Show a table: st.dataframe on a computer, phone_table on a phone."""
+    if on_phone():
+        phone_table(df, column_config)
+    else:
+        st.dataframe(styled(df), hide_index=True, width="stretch", column_config=column_config)
+
+
 def show_table(df, select_key=None, as_percent=None, help_text=None):
     """Show a table with readable headers. With select_key, one row can be selected; returns the selection.
 
@@ -1184,8 +1275,8 @@ def show_table(df, select_key=None, as_percent=None, help_text=None):
     help_text: column tooltips that replace the usual ones, keyed by readable header.
     """
     columns = stat_columns(percent() if as_percent is None else as_percent, help_text)
-    if select_key is None:
-        return st.dataframe(styled(readable(with_links(df))), hide_index=True, width="stretch", column_config=columns)
+    if select_key is None or on_phone():   # phones pick a row with a selectbox instead (see round_table)
+        return render_table(readable(with_links(df)), columns)
     return st.dataframe(styled(readable(with_links(df))), hide_index=True, width="stretch", column_config=columns,
                         on_select="rerun", selection_mode="single-row", key=select_key)
 
@@ -1226,12 +1317,21 @@ def round_table(rows, scoring, columns):
                                                    "each picks parts of the round's Full Code.")
     table = rows.loc[code_filters(rows, CODE_PARTS, f"filter_{scoring}"), columns]
     selectable = scoring in ("RP", "RW")
+    phone = on_phone()
     st.caption(f"{len(table)} of {len(rows)} rounds" +
-               ("  ·  Select a row to chart how far each judge was from that result." if selectable else ""))
+               (f"  ·  {'Pick a round below' if phone else 'Select a row'} to chart how far each judge was from "
+                "that result." if selectable else ""))
     event = show_table(table, select_key=f"table_{scoring}" if selectable else None, help_text=DANCER_ROUND_HELP)
     st.download_button(f"Download these {scoring} rounds as CSV", readable(table).to_csv(index=False).encode("utf-8"),
                        file_name=f"dancer_rounds_{scoring}.csv", mime="text/csv", key=f"csv_{scoring}")
-    picked = event.selection.rows if selectable and event is not None else []
+    if selectable and phone:   # a phone's table can't select rows, so pick the round here
+        labels = [f"{r.year} {r.event} · {r.round}" if {"year", "event", "round"} <= set(table.columns) else r.full_code
+                  for r in table.itertuples()]
+        choice = st.selectbox("Chart a round", range(len(table)), format_func=labels.__getitem__, index=None,
+                              placeholder="Pick a round…", key=f"pick_{scoring}")
+        picked = [] if choice is None else [choice]
+    else:
+        picked = event.selection.rows if selectable and event is not None else []
     if picked and picked[0] < len(table):
         couple_chart(rows.loc[table.index[picked[0]]], scoring)
 
@@ -1731,7 +1831,7 @@ def compare_table(source, scoring, datasets, measure):
                                                help=tips.get(c))
               for c in numbers}
     config["Dataset"] = st.column_config.Column(help="Each dataset's stats. The last row is B minus A.")
-    st.dataframe(styled(table), hide_index=True, width="stretch", column_config=config)
+    render_table(table, config)
 
 
 def compare_results(source, scoring, datasets):
