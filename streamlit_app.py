@@ -411,6 +411,9 @@ def judge_profile():
         SELECT (SELECT AVG(mean) FROM {t("judge_rp")} WHERE scoring = 'RP') AS rp,
                (SELECT 100 * SUM(correct) / SUM(total) FROM judge_yn) AS yn
     """).iloc[0]
+    by_year_rp = query(f"""SELECT year, AVG(mean) AS v FROM {t("judge_rp")} WHERE scoring = 'RP' GROUP BY year""")
+    by_year_yn = query("SELECT year, 100 * SUM(correct) / SUM(total) AS v FROM judge_yn GROUP BY year")
+    label = choice.title()
 
     rp = finals[finals.scoring == "RP"]
     cols = st.columns(4)
@@ -433,22 +436,35 @@ def judge_profile():
 
     left, right = st.columns(2)
     if not rp.empty:
-        trend = rp.groupby("year", as_index=False)["mean"].mean()
+        trend = rp.groupby("year")["mean"].mean()
         left.subheader("Distance from Final, by Year",
                        help=f"Their average distance from the final placement in each year's RP rounds, in "
-                            f"{unit('RP')}. Lower is closer.")
-        line_chart(left, trend.assign(year=trend.year.astype(str)).rename(columns={"year": "Year", "mean": "Avg Distance"}),
-                   "Year", "Avg Distance")
+                            f"{unit('RP')}. Lower is closer. The dashed gray line is every judge's RP rounds "
+                            "that year.")
+        trend_chart(left, trend, by_year_rp.set_index("year").v, label, "Avg Distance")
     if not callbacks.empty:
-        trend = callbacks.groupby("year", as_index=False)[["correct", "total"]].sum()
-        trend["percent_correct"] = 100 * trend.correct / trend.total
+        trend = callbacks.groupby("year")[["correct", "total"]].sum()
         right.subheader("Callback Accuracy, by Year",
-                        help="The share of their yes marks each year that went to dancers who advanced.")
-        line_chart(right, readable(trend.assign(year=trend.year.astype(str))), "Year", "Callback Accuracy")
+                        help="The share of their yes marks each year that went to dancers who advanced. The dashed "
+                             "gray line is every judge's yes marks that year.")
+        trend_chart(right, 100 * trend.correct / trend.total, by_year_yn.set_index("year").v, label,
+                    "Callback Accuracy (%)", fmt=".1f")
 
     st.subheader("Finals", help="Every RP and RW round they marked, newest first, with their distance from the "
                                 "final result over that round's finalists: the mean, quartiles and range.")
-    show_table(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]))
+    finals = finals.assign(round=round_label(finals))
+    phone = on_phone()
+    st.caption(("Pick a round below" if phone else "Select a row") + " to chart their marks in that round.")
+    event = show_table(finals.drop(columns=["comp_type", "division", "role"]), select_key="judge_finals")
+    if phone:   # a phone's table can't select rows, so pick the round here
+        labels = [f"{r.year} {r.event} · {r.round}" for r in finals.itertuples()]
+        pick = st.selectbox("Chart a round", range(len(finals)), format_func=labels.__getitem__, index=None,
+                            placeholder="Pick a round…", key="judge_pick")
+        picked = [] if pick is None else [pick]
+    else:
+        picked = event.selection.rows if event is not None else []
+    if picked and picked[0] < len(finals):
+        judge_round_chart(finals.iloc[picked[0]], judge_id, label)
     st.subheader("Callback Rounds", help="Every YN round they marked, newest first.")
     show_table(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
                help_text={"Correct": "Their yes marks that went to dancers who advanced.",
@@ -486,7 +502,19 @@ def event_results():
     st.subheader("Finals", help="Every RP and RW round at this event. The stats describe all the judges' marks "
                                 "in the round.")
     st.caption("Average distance between each judge's placement and the final placement. Lower means more agreement.")
-    show_table(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]))
+    finals = finals.assign(round=round_label(finals))
+    phone = on_phone()
+    st.caption(("Pick a round below" if phone else "Select a row") + " to chart their marks in that round.")
+    event = show_table(finals.drop(columns=["comp_type", "division", "role"]), select_key="judge_finals")
+    if phone:   # a phone's table can't select rows, so pick the round here
+        labels = [f"{r.year} {r.event} · {r.round}" for r in finals.itertuples()]
+        pick = st.selectbox("Chart a round", range(len(finals)), format_func=labels.__getitem__, index=None,
+                            placeholder="Pick a round…", key="judge_pick")
+        picked = [] if pick is None else [pick]
+    else:
+        picked = event.selection.rows if event is not None else []
+    if picked and picked[0] < len(finals):
+        judge_round_chart(finals.iloc[picked[0]], judge_id, label)
     st.subheader("Callback Rounds", help="Every YN round at this event, with all the judges' marks together.")
     show_table(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
                help_text={"Correct": "Yes marks, from all the judges, that went to dancers who advanced.",
@@ -884,6 +912,51 @@ def vbar_chart(where, df, x, y):
         x=alt.X(field=x, type="ordinal", axis=alt.Axis(labelAngle=0)), y=alt.Y(field=y, type="quantitative"),
         tooltip=[alt.Tooltip(field=x, type="ordinal"), alt.Tooltip(field=y, type="quantitative", format=",")])
     where.altair_chart(chart, width="stretch")
+
+
+def trend_chart(where, mine, everyone, name, y, fmt=",.2f"):
+    """A judge's yearly line next to the all-judges line (gray, dashed) for the same years.
+
+    mine and everyone: Series indexed by year. No zoom or pan, like line_chart.
+    """
+    years = [str(y_) for y_ in mine.index]
+    data = pd.concat([
+        pd.DataFrame({"Year": years, y: mine.to_numpy(), "Who": name}),
+        pd.DataFrame({"Year": years, y: everyone.reindex(mine.index).to_numpy(), "Who": "All judges"}),
+    ])
+    colors = chart_colors()
+    who = alt.Color("Who:N", title=None, scale=alt.Scale(domain=[name, "All judges"], range=[colors["a"], colors["marker"]]),
+                    legend=alt.Legend(orient="top"))
+    chart = alt.Chart(data).mark_line(point=True, strokeWidth=2).encode(
+        x=alt.X("Year:O", axis=alt.Axis(labelAngle=0)), y=alt.Y(field=y, type="quantitative"), color=who,
+        strokeDash=alt.StrokeDash("Who:N", scale=alt.Scale(domain=[name, "All judges"], range=[[1, 0], [5, 4]]),
+                                  legend=None),
+        tooltip=[alt.Tooltip("Year:O"), alt.Tooltip("Who:N", title="Who"), alt.Tooltip(field=y, type="quantitative",
+                                                                                      format=fmt)])
+    where.altair_chart(chart, width="stretch")
+
+
+def judge_round_chart(row, judge_id, name):
+    """The distribution chart for one judge's marks in one RP or RW round: how far each of their marks
+    was from that finalist's result."""
+    marks = query(f"""
+        SELECT m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no)
+        WHERE m.full_code = $code AND m.judge_id = $judge AND d.placement IS NOT NULL AND m.distance IS NOT NULL
+    """, code=row.full_code, judge=judge_id)
+    stats = row[["min", "q1", "mean", "q3", "max"]].astype(float)
+    if marks.empty or stats.isna().any():
+        st.info("There are no marks from this judge for this round, so it can't be charted.")
+        return
+    units = unit(row.scoring)
+    with st.container(border=True):
+        st.markdown(f"**{name} · {row.event} {row.year} · {row['round']}**",
+                    help=f"Each of their marks in this round as a distance from that finalist's result, in {units}. "
+                         "Bars further left mean they were closer to the results. The lines mark their Min, Q1, "
+                         "Mean, Q3 and Max for the round.")
+        st.altair_chart(distance_chart(marks.distance, stats, row.scoring, y_title="Share of Their Marks (%)",
+                                       as_percent=percent()), width="stretch")
+        st.caption(f"{len(marks)} marks, one per finalist. Mean {num(stats['mean'])}, IQR "
+                   f"{num(stats.q3 - stats.q1)} ({units}). [Open the round summary]({round_link(row.full_code)})")
 
 
 def distance_chart(distances, stats, scoring, x_max=None, y_max=None, x_title=None, y_title=None,
