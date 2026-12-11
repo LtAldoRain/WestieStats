@@ -175,14 +175,14 @@ NAMES = """
 """
 
 
-# RP/RW distances can be shown as a percent of the round (sidebar switch). The _pct views hold the same
-# columns with every distance divided by the round's scale, times 100: the number of entries for RP,
-# the highest minus the lowest score any judge gave for RW.
+# RP/RW distances are shown as a percent of the round unless the sidebar switch is turned off. The _pct
+# views hold the same columns with every distance divided by the round's scale, times 100: the number of
+# entries for RP, the highest minus the lowest score any judge gave for RW.
 PCT_KEY = "percent_stats"
 
 
 def percent():
-    return bool(st.session_state.get(PCT_KEY))
+    return bool(st.session_state.get(PCT_KEY, True))
 
 
 def t(name):
@@ -452,19 +452,16 @@ def judge_profile():
 
     st.subheader("Finals", help="Every RP and RW round they marked, newest first, with their distance from the "
                                 "final result over that round's finalists: the mean, quartiles and range.")
-    finals = finals.assign(round=round_label(finals))
-    phone = on_phone()
-    st.caption(("Pick a round below" if phone else "Select a row") + " to chart their marks in that round.")
-    event = show_table(finals.drop(columns=["comp_type", "division", "role"]), select_key="judge_finals")
-    if phone:   # a phone's table can't select rows, so pick the round here
-        labels = [f"{r.year} {r.event} · {r.round}" for r in finals.itertuples()]
-        pick = st.selectbox("Chart a round", range(len(finals)), format_func=labels.__getitem__, index=None,
-                            placeholder="Pick a round…", key="judge_pick")
-        picked = [] if pick is None else [pick]
-    else:
-        picked = event.selection.rows if event is not None else []
-    if picked and picked[0] < len(finals):
-        judge_round_chart(finals.iloc[picked[0]], judge_id, label)
+    picked = None
+    if not finals.empty:
+        st.caption("Pick an event below to chart their marks in one of its rounds.")
+    show_table(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]))
+    if not finals.empty:
+        picked = pick_round(finals, "judge_pick")
+    if picked is not None:
+        row = finals.loc[picked].copy()
+        row["round"] = round_label(finals.loc[[picked]]).iloc[0]
+        judge_round_chart(row, judge_id, label)
     st.subheader("Callback Rounds", help="Every YN round they marked, newest first.")
     show_table(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
                help_text={"Correct": "Their yes marks that went to dancers who advanced.",
@@ -502,19 +499,7 @@ def event_results():
     st.subheader("Finals", help="Every RP and RW round at this event. The stats describe all the judges' marks "
                                 "in the round.")
     st.caption("Average distance between each judge's placement and the final placement. Lower means more agreement.")
-    finals = finals.assign(round=round_label(finals))
-    phone = on_phone()
-    st.caption(("Pick a round below" if phone else "Select a row") + " to chart their marks in that round.")
-    event = show_table(finals.drop(columns=["comp_type", "division", "role"]), select_key="judge_finals")
-    if phone:   # a phone's table can't select rows, so pick the round here
-        labels = [f"{r.year} {r.event} · {r.round}" for r in finals.itertuples()]
-        pick = st.selectbox("Chart a round", range(len(finals)), format_func=labels.__getitem__, index=None,
-                            placeholder="Pick a round…", key="judge_pick")
-        picked = [] if pick is None else [pick]
-    else:
-        picked = event.selection.rows if event is not None else []
-    if picked and picked[0] < len(finals):
-        judge_round_chart(finals.iloc[picked[0]], judge_id, label)
+    show_table(finals.assign(round=round_label(finals)).drop(columns=["comp_type", "division", "role"]))
     st.subheader("Callback Rounds", help="Every YN round at this event, with all the judges' marks together.")
     show_table(callbacks.assign(round=round_label(callbacks)).drop(columns=["comp_type", "division", "role"]),
                help_text={"Correct": "Yes marks, from all the judges, that went to dancers who advanced.",
@@ -934,6 +919,32 @@ def trend_chart(where, mine, everyone, name, y, fmt=",.2f"):
         tooltip=[alt.Tooltip("Year:O"), alt.Tooltip("Who:N", title="Who"), alt.Tooltip(field=y, type="quantitative",
                                                                                       format=fmt)])
     where.altair_chart(chart, width="stretch")
+
+
+ROUND_PICKS = [("event", "Event"), ("year", "Year"), ("comp_type", "Comp Type"), ("division", "Division"),
+               ("role", "Role"), ("round", "Round")]
+
+
+def pick_round(rounds, key):
+    """Narrow rounds down one field at a time (event, year, comp type, division, role, round) and return the
+    index of the round left, or None until there is one. A field with only one option left is filled in
+    for the viewer instead of asked."""
+    left = rounds.assign(role=rounds.role.fillna(""))
+    cols = st.columns([3, 1, 1, 1, 1, 1])
+    for (field, title), col in zip(ROUND_PICKS, cols):
+        options = list(dict.fromkeys(left[field]))
+        if field == "year":
+            options.sort(reverse=True)
+        if len(options) == 1:
+            value = options[0]
+            if value != "":   # show what was filled in; a blank role just means the division has none
+                col.selectbox(title, options, disabled=True, key=f"{key}_{field}_only")
+        else:
+            value = col.selectbox(title, options, index=None, placeholder="Pick…", key=f"{key}_{field}")
+            if value is None:
+                return None
+        left = left[left[field] == value]
+    return left.index[0]
 
 
 def judge_round_chart(row, judge_id, name):
@@ -2012,6 +2023,7 @@ page = st.sidebar.radio("Page", names, index=names.index(linked) if linked else 
 if page != linked:
     st.query_params.clear()
     st.query_params["page"] = page
+st.session_state.setdefault(PCT_KEY, True)  # percents unless the viewer switches them off
 st.sidebar.toggle("RP/RW stats as % of the round", key=PCT_KEY,
                   help="Show every judge distance in RP and RW rounds as a percent: for RP, of the number of "
                        "entries (1.2 places among 12 entries is 10%); for RW, of the range between the highest and "
