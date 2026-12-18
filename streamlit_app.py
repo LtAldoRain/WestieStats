@@ -2203,6 +2203,75 @@ def intervals_page():
         interval_results()
 
 
+# The stats a judge is ranked on: (column, label, True if a lower value is better)
+RANKED_STATS = [("mean", "Mean", True), ("median", "Median", True), ("p90", "90th Percentile", True),
+                ("exact", "Exact", False)]
+
+
+def judge_comparison(judge_id, name, codes, units):
+    """Where one judge's stats rank among every judge with enough finals in the same rounds."""
+    judges = query(f"""
+        SELECT m.judge_id, COUNT(DISTINCT m.full_code) AS finals, AVG(m.distance) AS mean,
+               QUANTILE_DISC(m.distance, 0.5) AS median, QUANTILE_DISC(m.distance, 0.9) AS p90,
+               100 * AVG(CASE WHEN m.distance = 0 THEN 1 ELSE 0 END) AS exact
+        FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no) JOIN judges j USING (judge_id)
+        WHERE m.full_code IN (SELECT UNNEST($codes)) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
+              AND NOT STARTS_WITH(j.name, 'JUDGE ')
+        GROUP BY m.judge_id
+    """, codes=codes)
+    mine = judges[judges.judge_id == judge_id]
+    if mine.empty:
+        return
+    mine = mine.iloc[0]
+    st.subheader("Compared with Other Judges",
+                 help="Where this judge's stats rank among other judges' stats, over the rounds the filters pick. "
+                      "Only judges with at least the chosen number of finals are compared, so a judge with a few "
+                      "lucky finals doesn't set the bar.")
+    minimum = st.slider("Compare with judges who have at least this many finals", 1, 50, 20, key="ci_min_finals",
+                        help="Fewer finals make a judge's stats noisy. 20 keeps the comparison group fair; lower it "
+                             "to compare with more judges.")
+    others = judges[(judges.finals >= minimum) & (judges.judge_id != judge_id)]
+    if len(others) < 5:
+        st.info(f"Only {len(others)} other judges have {minimum}+ finals in these rounds. Lower the minimum or "
+                "widen the filters.")
+        return
+    rows = []
+    for column, label, lower_better in RANKED_STATS:
+        value, theirs = mine[column], others[column].astype(float)
+        worse = (theirs > value) if lower_better else (theirs < value)
+        beat = 100 * (worse.sum() + 0.5 * (theirs == value).sum()) / len(theirs)   # ties count half
+        shown = f"{value:.1f}%" if column == "exact" else num(value)
+        middle = f"{theirs.median():.1f}%" if column == "exact" else num(theirs.median())
+        rows.append({"Stat": label, name.title(): shown, "Middle Judge": middle,
+                     "Better Than": f"{beat:.0f}% of judges", "Rank": f"Top {max(100 - beat, 1):.0f}%"})
+    st.caption(f"Against {len(others):,} other judges with {minimum}+ finals in these rounds. "
+               f"{name.title()} has {int(mine.finals)} finals here" +
+               (", fewer than the minimum, so read their ranks as rough." if mine.finals < minimum else "."))
+    render_table(pd.DataFrame(rows), {
+        "Middle Judge": st.column_config.TextColumn(help="The median of the compared judges' values."),
+        "Better Than": st.column_config.TextColumn(help="The share of compared judges this judge beats: closer to "
+                                                        "the result, or more often exact. Ties count half."),
+        "Rank": st.column_config.TextColumn(help="Top 10% means only a tenth of compared judges did better.")})
+
+    picked = st.selectbox("Chart", [label for _, label, _ in RANKED_STATS], index=2, key="ci_rank_stat")
+    column = next(c for c, label, _ in RANKED_STATS if label == picked)
+    colors = chart_colors()
+    title = f"{picked} ({'% of marks' if column == 'exact' else units})"
+    bars = alt.Chart(others).mark_bar(color=colors["bar"]).encode(
+        x=alt.X(f"{column}:Q", bin=alt.Bin(maxbins=40), title=title),
+        y=alt.Y("count():Q", title="Judges"),
+        tooltip=[alt.Tooltip(f"{column}:Q", bin=alt.Bin(maxbins=40), title=picked),
+                 alt.Tooltip("count():Q", title="Judges")])
+    rule = alt.Chart(pd.DataFrame({"value": [float(mine[column])], "who": [name.title()]})).mark_rule(
+        color=colors["b"], strokeWidth=3).encode(x="value:Q", tooltip=[alt.Tooltip("who:N", title="Judge"),
+                                                                       alt.Tooltip("value:Q", title=picked,
+                                                                                   format=".1f")])
+    st.altair_chart(alt.layer(bars, rule).properties(height=260), width="stretch")
+    st.caption(f"Each bar counts the compared judges with that {picked.lower()}; the orange line is "
+               f"{name.title()}. A rank is noisy for judges with few finals: their own interval above shows how "
+               "much their value could move.")
+
+
 def interval_results():
     access, problem = viewer_access()
     signed_in_sidebar()
@@ -2291,6 +2360,8 @@ def interval_results():
     right.altair_chart(interval_chart(table[~typical], f"Distance from Result ({units})"), width="stretch")
     st.caption("Bars run from low to high; one-sided bounds run from the estimate up to the bound. "
                "The tick is the estimate.")
+    if judge_id is not None:
+        judge_comparison(judge_id, name, codes, units)
 
     st.subheader("Other Stats", help="What to read beside the intervals.")
     render_table(pd.DataFrame([
