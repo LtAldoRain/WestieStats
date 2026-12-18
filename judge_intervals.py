@@ -21,7 +21,7 @@ from scipy import stats
 
 LEVELS = (0.90, 0.95, 0.99)
 REPS = 2000          # bootstrap resamples: enough for 99% intervals (Efron & Tibshirani recommend >= 1000)
-CHUNK = 200          # resamples weighed at once, to keep memory small for big datasets
+CELLS = 2_000_000    # most resample weights held at once (16 MB), so big datasets fit in a small server
 
 
 @dataclass(frozen=True)
@@ -117,6 +117,11 @@ def _quantile(x, q):
 
 # ---------------------------------------------------------------- the bootstrap
 
+def _chunk(marks):
+    """How many resamples to weigh at once: at most CELLS weights in memory."""
+    return max(1, min(200, CELLS // max(marks, 1)))
+
+
 def _bootstrap_stats(x, g, stat, reps, rng):
     """reps values of stat over resamples of whole clusters.
 
@@ -126,15 +131,26 @@ def _bootstrap_stats(x, g, stat, reps, rng):
     sums, sizes = _cluster_sums(x, g)
     groups = len(sums)
     out = np.empty(reps)
-    order = np.argsort(x, kind="stable")
-    sorted_x, sorted_g = x[order], g[order]
-    for start in range(0, reps, CHUNK):
-        k = min(CHUNK, reps - start)
+    # Quantiles: weigh each distinct value rather than each mark when that is smaller. Percent distances
+    # take few distinct values (places / entries), so a cluster x value table turns 300,000 marks into a
+    # few hundred columns.
+    values, which = np.unique(x, return_inverse=True)
+    if stat != "mean" and groups * len(values) <= CELLS * 5:
+        table = np.zeros((groups, len(values)))
+        np.add.at(table, (g, which), 1)
+        sorted_x, expand, chunk = values, None, 200
+    else:
+        order = np.argsort(x, kind="stable")
+        sorted_x, expand, chunk = x[order], g[order], _chunk(len(x))
+    for start in range(0, reps, chunk):
+        k = min(chunk, reps - start)
         counts = rng.multinomial(groups, np.full(groups, 1 / groups), size=k).astype(float)
         if stat == "mean":
             out[start:start + k] = (counts @ sums) / np.maximum(counts @ sizes, 1)
+        elif expand is None:
+            out[start:start + k] = _weighted_quantiles(sorted_x, counts @ table, stat)
         else:
-            out[start:start + k] = _weighted_quantiles(sorted_x, counts[:, sorted_g], stat)
+            out[start:start + k] = _weighted_quantiles(sorted_x, counts[:, expand], stat)
     return out
 
 
@@ -146,8 +162,9 @@ def _jackknife(x, g, stat):
     order = np.argsort(x, kind="stable")
     sorted_x, sorted_g = x[order], g[order]
     groups, out = len(sums), np.empty(len(sums))
-    for start in range(0, groups, CHUNK):
-        rows = np.arange(start, min(start + CHUNK, groups))
+    chunk = _chunk(len(x))
+    for start in range(0, groups, chunk):
+        rows = np.arange(start, min(start + chunk, groups))
         weights = (sorted_g[None, :] != rows[:, None]).astype(float)
         out[rows] = _weighted_quantiles(sorted_x, weights, stat)
     return out
