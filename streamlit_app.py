@@ -2132,7 +2132,7 @@ Three facts about these distances shape every method below:
 - **They come in steps.** In a 5-couple final the only possible RP percents are 0, 20, 40, 60 and 80%.
 - **Marks in the same final aren't independent.** They share the same couples and the same result, and an easy
   final is easy for every judge. So the page treats each **final**, not each mark, as one independent piece of
-  evidence. Across all RP finals, 337,000 marks carry about as much information as 37,000 independent ones.
+  evidence. Across all RP finals, 337,000 marks carry about as much information as 90,000 independent ones.
 
 The example numbers below are from all RP finals in the dataset, in December 2026.
 """
@@ -2148,7 +2148,7 @@ SUMMARY_GUIDE = [
      "intervals as rough. The median judge has only 8 RP finals; 331 of 1,379 judges have 30 or more."),
     ("Effective Marks", "How many independent marks the data is worth.",
      "Marks ÷ design effect (below).",
-     "All RP finals: 337,000 marks ÷ a design effect of about 9 ≈ 37,000 effective marks."),
+     "All RP finals: 337,000 marks ÷ a design effect of about 3.7 ≈ 90,000 effective marks."),
     ("Exact", "The share of marks that matched the result exactly.",
      "Marks with distance 0 ÷ all marks.",
      "About 27% for RP. Almost no RW marks are exact, because scores rarely equal an average to the decimal."),
@@ -2180,10 +2180,11 @@ SUMMARY_GUIDE = [
     ("Intraclass correlation (ICC)", "How much marks in the same final move together.",
      "One-way analysis of variance: the variance between finals' averages ÷ (between + within), adjusted for "
      "finals of different sizes.",
-     "0 means finals don't matter; 1 means every mark in a final is the same. RP is about 0.14."),
+     "0 means finals don't matter; 1 means every mark in a final is the same. RP is about 0.05."),
     ("Design effect", "How much clustering in finals inflates the uncertainty.",
      "1 + (average marks per final − 1) × ICC (Kish's formula).",
-     "About 9 for RP: an interval that treated every mark as independent would be about 3 (√9) times too narrow."),
+     "About 3.7 for RP: an interval that treated every mark as independent would be about half (1 ÷ √3.7) "
+     "as wide as it should be."),
 ]
 
 INTERVALS_GUIDE = """
