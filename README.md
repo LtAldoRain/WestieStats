@@ -49,10 +49,12 @@ streamlit run streamlit_app.py
 
 or, with uv: `uv sync` then `uv run streamlit run streamlit_app.py`.
 
-## Error Intervals page
+## Error intervals
 
 Confidence intervals (90, 95 and 99%) for how far judges' marks are from the result, by several methods,
-because the distances aren't normally distributed and marks in the same final aren't independent. The math is in
+because the distances aren't normally distributed and marks in the same final aren't independent. They appear on
+Judge Profile (with filters and a ranking against other judges), Compare (datasets A and B side by side) and,
+as lighter context, Round Summary. About the Stats explains every stat. The math is in
 `judge_intervals.py`; `tests/` checks it (`python -m pytest tests`).
 
 - `analysis/coverage_simulation.py` simulates finals with a known truth and reports how often each method's

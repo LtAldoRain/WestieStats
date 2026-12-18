@@ -470,6 +470,8 @@ def judge_profile():
                           "Total": "Their yes marks in the round.",
                           "Callback Accuracy": "Correct ÷ Total: the share of their yes marks that went to "
                                                "dancers who advanced."})
+    st.divider()
+    judge_error_section(judge_id, choice)
 
 
 def event_results():
@@ -732,6 +734,36 @@ def callback_round(code, scoring, round_id, dancers):
         show_table(table[["dancer", "dancer_role", "partner", "yes_votes", "result"]])
 
 
+def size_group(size):
+    """The round-size group of SIZE_GROUP, for one size."""
+    return "Small (6 or fewer)" if size <= 6 else "Medium (7-10)" if size <= 10 else "Large (11+)"
+
+
+def round_context(scoring, round_id, stats, distances, units):
+    """How this round's judging compares: exact share, 90th percentile, and its rank among similar rounds.
+
+    One round is one unit of evidence, so it gets no confidence interval; these describe it instead.
+    """
+    d = distances.astype(float)
+    group = size_group(int(stats["size"]))
+    similar = query(f"""
+        SELECT r.mean FROM {t("round_rp")} r
+        WHERE r.scoring = $s AND r.round_id = $r AND {SIZE_GROUP} = $g AND r.mean IS NOT NULL
+    """, s=scoring, r=round_id, g=group).astype(float)["mean"]
+    cols = st.columns(3)
+    cols[0].metric("Exact", f"{100 * (d == 0).mean():.0f}%", help="Share of the judges' marks that matched the "
+                                                                    "result exactly.")
+    cols[1].metric("90th Percentile", num(judge_intervals._quantile(d.to_numpy(), 0.9)),
+                   help=f"9 in 10 of the judges' marks were this close to the result or closer, in {units}.")
+    if len(similar) >= 5:
+        beat = 100 * ((similar > stats["mean"]).sum() + 0.5 * (similar == stats["mean"]).sum() - 0.5) / (len(similar) - 1)
+        cols[2].metric("Agreement Rank", f"Top {max(100 - beat, 1):.0f}%",
+                       help=f"Where this round's mean distance ranks among {len(similar) - 1:,} other {scoring} "
+                            f"rounds of the same type with {group.split(' (')[1][:-1]} entries. Top 10% means the "
+                            "judges agreed with the result more than in 90% of those rounds.")
+    about_link()
+
+
 def placement_round(code, scoring, round_id, dancers):
     # Admins see every judge's rows in the Judges and Judge Pairs tables; signed-in viewers see only rows
     # for their own judges; everyone else sees neither table
@@ -766,6 +798,7 @@ def placement_round(code, scoring, round_id, dancers):
                          f"({units}). Bars further left mean the judges were closer to the results.")
         st.altair_chart(distance_chart(marks.distance, stats, scoring, as_percent=percent()), width="stretch")
         explain(DISTRIBUTION_EXPLAINED.format(unit=units))
+        round_context(scoring, round_id, stats, marks.distance, units)
 
     # One row per finalist entry: "Leader & Follower", or "Am & Pro" in pro-am divisions
     results = query(f"""
@@ -1759,20 +1792,23 @@ def judge_distances(rows):
             FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no) {join}
             WHERE m.full_code IN (SELECT UNNEST($codes)) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
         """, codes=codes)
-        return marks.merge(wanted, on=["judge_id", "full_code"]).distance
+        return marks.merge(wanted, on=["judge_id", "full_code"]).set_index("full_code").distance
     except Exception:
         return None
 
 
 def compare_distances(source, rows):
-    """The judges' distances from the result behind one RP or RW dataset (None if they can't be read)."""
+    """The judges' distances from the result behind one RP or RW dataset (None if they can't be read).
+
+    Indexed by FullCode, so the intervals can treat each round as one unit.
+    """
     if source == "Judges":
         return judge_distances(rows)
     if source == "Rounds":
         return query(f"""
-            SELECT m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no)
+            SELECT m.full_code, m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no)
             WHERE m.full_code IN (SELECT UNNEST($codes)) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
-        """, codes=tuple(sorted(set(rows.full_code)))).distance
+        """, codes=tuple(sorted(set(rows.full_code)))).set_index("full_code").distance
     # Dancers: the marks for each of their placed entries (a couple in the dataset twice counts once)
     placed = rows[rows.entry_no.notna() & rows.placement.notna()]
     if placed.empty:
@@ -1782,7 +1818,7 @@ def compare_distances(source, rows):
         SELECT full_code, entry_no, distance FROM {t("judge_marks")}
         WHERE full_code IN (SELECT UNNEST($codes)) AND distance IS NOT NULL
     """, codes=tuple(sorted(set(entries.full_code))))
-    return marks.astype({"entry_no": int}).merge(entries, on=["full_code", "entry_no"]).distance
+    return marks.astype({"entry_no": int}).merge(entries, on=["full_code", "entry_no"]).set_index("full_code").distance
 
 
 def summary(values):
@@ -1920,6 +1956,38 @@ def compare_table(source, scoring, datasets, measure):
     render_table(table, config)
 
 
+def compare_intervals(names, values, x_title):
+    """Each dataset's recommended 95% intervals, side by side, treating each round as one unit."""
+    rows, tables = [], []
+    for name, v in zip(names, values):
+        if len(v) < 2:
+            continue
+        table, info = error_intervals(tuple(v.to_numpy()), tuple(v.index.astype(str)))
+        best = recommended(table[table.level == 0.95], info["rounds"]).set_index("target")
+        tables.append(best)
+        mean, median = best.loc["Mean"], best.loc["Median"]
+        upper = best.iloc[-1]
+        rows.append({"Dataset": name, "Rounds": info["rounds"], "Mean": mean.estimate,
+                     "Mean, 95% CI": interval_text(mean.low, mean.high),
+                     "Median, 95% CI": interval_text(median.low, median.high),
+                     "90% of Marks Under": interval_text(upper.low, upper.high)})
+    if len(rows) < 2:
+        return
+    st.markdown("**Confidence Intervals**",
+                help="95% intervals that treat each round, not each mark, as one independent unit, since marks in "
+                     "the same round move together. Cluster-robust t for the mean under 30 rounds, BCa bootstrap "
+                     "from 30 up; cluster bootstrap for the median; Wilks bound for a single mark.")
+    render_table(pd.DataFrame(rows), {"Mean": st.column_config.NumberColumn(format="%.2f"),
+                                      "Rounds": st.column_config.NumberColumn(format="%d")})
+    a, b = (t_.loc["Mean"] for t_ in tables)
+    apart = a.high < b.low or b.high < a.low
+    st.caption(f"{x_title}. The mean intervals " + ("don't overlap, so the two datasets clearly differ."
+                                                    if apart else "overlap, so the difference between the two "
+                                                                  "datasets may be chance.")
+               + " Overlap is a rough check, not a formal test.")
+    about_link()
+
+
 def compare_results(source, scoring, datasets):
     """The charts and stats for two datasets, on shared axes."""
     measure = compare_measure(source, scoring, datasets)
@@ -1950,6 +2018,8 @@ def compare_results(source, scoring, datasets):
     st.markdown("**Stats**", help="One row per dataset, over the values charted below, and the difference "
                                   "between them.")
     compare_table(source, scoring, datasets, measure)
+    if kind not in ("YN", "avg"):
+        compare_intervals(names, values, measure["x_title"])
     columns = st.columns(2)
     colors = chart_colors()
     for column, name, dot, v, s in zip(columns, names, (colors["a"], colors["b"]), values, stats):
@@ -2015,26 +2085,7 @@ def compare_page():
 
 # ---------------------------------------------------------------- error intervals
 
-INTERVALS_PAGE = "Error Intervals"
-INTERVALS_EXPLAINED = """
-**Two questions.** The **Mean** and **Median** rows answer *how far off are the marks on average*: with more
-finals they shrink toward one number. The **{upper}** rows answer *how far off can one mark be*: an upper bound
-that, at the stated confidence, at least {coverage}% of all marks fall under. It does not shrink to 0 with more data.
-
-**Why several methods.** Distances are never negative, skewed, lumpy and mostly 0 or 1 place off, so the
-textbook t-interval (which assumes a bell curve and independent marks) is shown only as a baseline. Marks in
-the same final share its couples and its result, so they aren't independent. The **cluster** methods resample
-or weigh whole finals instead of single marks, which is what keeps them honest. In a simulation of finals like
-these, the naive t-interval held the true mean only about 61% of the time when it claimed 95%; the
-cluster-robust t and the cluster bootstrap held it 93-95% of the time.
-
-**Which to read.** Fewer than 30 finals: the **cluster-robust t** for the mean (the bootstrap runs too narrow
-with few finals). 30 or more: the **BCa bootstrap**. For a single mark, the **Wilks bound** (it needs at least
-29 marks at 95%, 44 at 99%).
-
-**Keep in mind.** A judge's own mark is one of the votes behind the result, so distances lean small, more so in
-small panels. On the percent scale, a judge placing at random would average about 33% of the field.
-"""
+ABOUT_PAGE = "About the Stats"
 
 
 @st.cache_data(max_entries=200, show_spinner="Working out the intervals…")
@@ -2067,7 +2118,7 @@ def interval_chart(table, x_title):
 
 
 STATS_GUIDE_INTRO = """
-Every number on the Intervals tab starts from one thing: a judge's **distance** from the result. For each
+Every error stat in the app starts from one thing: a judge's **distance** from the result. For each
 finalist, it is how far that judge's mark was from where the couple finished: |judge's place − final place| for
 RP, |judge's score − the couple's average score| for RW. With the sidebar switch on (the default), it is shown as
 a percent of the round, so finals of different sizes can be pooled: for RP, a percent of the number of entries
@@ -2182,7 +2233,7 @@ of the time when it claimed 95%; the cluster-robust t and the cluster bootstrap 
 
 
 def stats_guide():
-    """What every stat on the Intervals tab represents, and how it is calculated."""
+    """What every error stat represents, and how it is calculated."""
     st.markdown(STATS_GUIDE_INTRO)
     st.markdown("#### The summary stats")
     # A markdown table, so the long cells wrap instead of scrolling
@@ -2192,15 +2243,12 @@ def stats_guide():
     st.markdown(INTERVALS_GUIDE)
 
 
-def intervals_page():
-    st.header(INTERVALS_PAGE)
-    st.caption("Confidence intervals for how far judges' marks are from the result, worked out several ways "
-               "because the distances aren't normally distributed.")
-    results, guide = st.tabs(["Intervals", "What the Stats Mean"])
-    with guide:
-        stats_guide()
-    with results:
-        interval_results()
+def about_page():
+    st.header(ABOUT_PAGE)
+    st.caption("What the error intervals and stats on Judge Profile, Round Summary and Compare represent, and how "
+               "they are worked out.")
+    signed_in_sidebar()
+    stats_guide()
 
 
 # The stats a judge is ranked on: (column, label, True if a lower value is better)
@@ -2272,62 +2320,49 @@ def judge_comparison(judge_id, name, codes, units):
                "much their value could move.")
 
 
-def interval_results():
-    access, problem = viewer_access()
-    signed_in_sidebar()
-    left, right = st.columns(2)
-    scoring = left.radio("Scoring", ["RP", "RW"], format_func=SCORINGS.get, horizontal=True, key="ci_scoring")
-    scopes = ["All judges"] + (["One judge"] if access is not None else [])
-    if st.session_state.get("ci_scope") not in scopes:   # e.g. One judge, after signing out
-        st.session_state["ci_scope"] = scopes[0]
-    scope = right.radio("Marks", scopes, horizontal=True, key="ci_scope",
-                        help="All judges pools every judge's marks. One judge needs judge access.")
-    if problem == "signed_out":
-        right.button("Sign in to see one judge", on_click=st.login, key="ci_login",
-                     help="Judge data is private. Sign in with the Google account you were given access with.")
+# Round size groups: percents put sizes on one scale, but small finals still behave differently (a place off in
+# a 5-couple final is 20%, and exact marks are easier), so they can be looked at apart
+SIZE_GROUP = ("CASE WHEN r.size <= 6 THEN 'Small (6 or fewer)' WHEN r.size <= 10 THEN 'Medium (7-10)' "
+              "ELSE 'Large (11+)' END")
+FILTER_PARTS = [("year", "Year"), ("comp_type", "Type"), ("division", "Division"), ("round", "Round"),
+                ("size_group", "Entries")]
 
-    judge_id = None
-    if scope == "One judge":
-        judges = allowed(query("""
-            SELECT DISTINCT j.judge_id, j.name FROM judge_rp r JOIN judges j USING (judge_id)
-            WHERE r.scoring = $scoring AND NOT STARTS_WITH(j.name, 'JUDGE ') ORDER BY name
-        """, scoring=scoring), access)
-        name = st.selectbox("Judge", judges.name, index=None, placeholder="Type a name…", key="ci_judge")
-        if not name:
-            st.info("Pick a judge to see their intervals.")
-            return
-        judge_id = int(judges.loc[judges.name == name, "judge_id"].iloc[0])
 
-    rounds = query(f"""
-        SELECT r.full_code, r.year, r.comp_type, d.code AS division, r.role, ro.name AS round,
-               CASE WHEN r.size <= 6 THEN 'Small (6 or fewer)' WHEN r.size <= 10 THEN 'Medium (7-10)'
-                    ELSE 'Large (11+)' END AS size_group
-        FROM round_rp r {NAMES} WHERE r.scoring = $scoring
-    """, scoring=scoring)
-    # Round size: percents put sizes on one scale, but small finals still behave differently (a place off in
-    # a 5-couple final is 20%, and exact marks are easier), so they can be looked at apart
-    keep = code_filters(rounds, [("year", "Year"), ("comp_type", "Type"), ("division", "Division"),
-                                 ("round", "Round"), ("size_group", "Entries")], "ci")
-    codes = tuple(sorted(rounds.full_code[keep].dropna()))
-    if not codes:
-        st.warning("No rounds match these filters.")
-        return
-    judge_filter, params = ("AND m.judge_id = $judge", {"judge": judge_id}) if judge_id is not None else ("", {})
-    marks = query(f"""
-        SELECT m.full_code, m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no)
-        WHERE m.full_code IN (SELECT UNNEST($codes)) AND d.placement IS NOT NULL AND m.distance IS NOT NULL
-              {judge_filter}
-    """, codes=codes, **params)
-    if len(marks) < 2:
-        st.warning("Not enough marks to work out intervals.")
-        return
-    table, info = error_intervals(tuple(marks.distance.astype(float)), tuple(marks.full_code))
-    units = unit(scoring) if percent() else ("places" if scoring == "RP" else "points")
+def distance_units(scoring):
+    return unit(scoring) if percent() else ("places" if scoring == "RP" else "points")
 
-    cols = st.columns(6)
-    cols[0].metric("Marks", f"{info['marks']:,}", help="Judge marks used: one per judge per placed entry.")
-    cols[1].metric("Finals", f"{info['rounds']:,}", help="Rounds the marks come from. The intervals treat these, "
+
+def interval_text(low, high):
+    """10.21 – 12.40, or ≤ 33.33 for a one-sided bound, or n/a."""
+    return ("≤ " if np.isnan(low) else f"{low:.2f} – ") + ("n/a" if np.isnan(high) else f"{high:.2f}")
+
+
+def recommended(table, finals):
+    """The interval to read for each question: cluster-robust t for the mean under 30 finals and BCa from 30 up,
+    the cluster bootstrap for the median, and Wilks for one mark."""
+    return table[table.key.isin(["cluster_t" if finals < 30 else "boot_bca", "median_boot", "wilks"])]
+
+
+def interval_rows(table):
+    """One row per target and method, with a column per confidence level."""
+    shown = table.drop_duplicates(["target", "method"])[["target", "method", "estimate", "assumes"]]
+    shown = shown.reset_index(drop=True)
+    for level, rows in table.groupby("level", sort=True):
+        shown[f"{level:.0%}"] = [interval_text(lo, hi) for lo, hi in zip(rows.low, rows.high)]
+    return shown.rename(columns={"target": "Stat", "method": "Method", "estimate": "Estimate",
+                                 "assumes": "Assumes"})
+
+
+def about_link(text="How these stats are worked out"):
+    st.markdown(f"[{text}]({app_url()}?page={quote(ABOUT_PAGE)})")
+
+
+def interval_summary(table, info, units):
+    """The headline numbers, the recommended intervals, and every method in an expander."""
+    cols = st.columns(5)
+    cols[0].metric("Finals", f"{info['rounds']:,}", help="Rounds the marks come from. The intervals treat these, "
                                                           "not single marks, as the independent units.")
+    cols[1].metric("Marks", f"{info['marks']:,}", help="Judge marks used: one per judge per placed entry.")
     effective = info["effective_marks"]
     cols[2].metric("Effective Marks", "–" if np.isnan(effective) else f"{effective:,.0f}",
                    help=f"Marks ÷ design effect ({info['design_effect']:.2f}). Marks in the same final move "
@@ -2335,35 +2370,83 @@ def interval_results():
                         "as this many independent marks.")
     cols[3].metric("Exact", f"{100 * info['exact']:.0f}%", help="Share of marks with distance 0: the judge "
                                                                   "matched the result.")
-    cols[4].metric("Median", num(info["median"]), help=f"Half the marks were closer than this, in {units}.")
-    cols[5].metric("90th Percentile", num(info["p90"]), help=f"9 in 10 marks were this close or closer, in {units}.")
+    cols[4].metric("90th Percentile", num(info["p90"]), help=f"9 in 10 marks were this close or closer, in {units}.")
     if info["rounds"] < 30:
-        st.warning(f"Only {info['rounds']} finals. Bootstrap intervals run too narrow with fewer than about 30 "
-                   "finals: read the cluster-robust t for the mean.")
+        st.caption(f"Only {info['rounds']} finals, so read these intervals as rough.")
+    best = interval_rows(recommended(table, info["rounds"])).drop(columns="Assumes")
+    best["Stat"] = best.Stat.replace({"Mean": "Mean (typical error)", "Median": "Median (typical error)"})
+    best["Stat"] = best.Stat.str.replace(r"^(\d+)th percentile$", r"\1% of marks are under (one mark)", regex=True)
+    render_table(best, {"Estimate": st.column_config.NumberColumn(format="%.2f", help="The value from the data.")})
+    st.caption(f"In {units}. The mean and median rows are ranges that hold the true typical error at 90, 95 or 99% "
+               "confidence; the last row is an upper bound for a single mark (≤).")
 
-    shown = table.drop_duplicates(["target", "method"])[["target", "method", "estimate", "assumes"]].reset_index(drop=True)
-    for level, rows in table.groupby("level", sort=True):
-        shown[f"{level:.0%}"] = [("≤ " if np.isnan(lo) else f"{lo:.2f} – ") + ("n/a" if np.isnan(hi) else f"{hi:.2f}")
-                                 for lo, hi in zip(rows.low, rows.high)]
-    st.subheader("Confidence Intervals", help=f"Each method's interval at 90, 95 and 99% confidence, in {units}. "
-                                              "≤ marks a one-sided upper bound; n/a means too few marks for it.")
-    shown = shown[[c for c in shown.columns if c != "assumes"] + ["assumes"]]
-    render_table(shown.rename(columns={"target": "Target", "method": "Method", "estimate": "Estimate",
-                                       "assumes": "Assumes"}),
-                 {"Estimate": st.column_config.NumberColumn(format="%.2f", help="The value from the data itself."),
-                  "Assumes": st.column_config.TextColumn(width="large")})
-    typical = table.target.isin(["Mean", "Median"])
-    left, right = st.columns(2)
-    left.markdown("**Typical Error**", help="Intervals for the mean and the median distance.")
-    left.altair_chart(interval_chart(table[typical], f"Distance from Result ({units})"), width="stretch")
-    right.markdown("**One Mark**", help="Upper bounds that at least 90% of marks fall under.")
-    right.altair_chart(interval_chart(table[~typical], f"Distance from Result ({units})"), width="stretch")
-    st.caption("Bars run from low to high; one-sided bounds run from the estimate up to the bound. "
-               "The tick is the estimate.")
-    if judge_id is not None:
-        judge_comparison(judge_id, name, codes, units)
+    with st.expander("Every method, and more stats"):
+        st.markdown("**Every Method**", help=f"Each method's interval at 90, 95 and 99% confidence, in {units}. "
+                                             "≤ marks a one-sided upper bound; n/a means too few marks for it.")
+        shown = interval_rows(table)
+        render_table(shown[[c for c in shown.columns if c != "Assumes"] + ["Assumes"]],
+                     {"Estimate": st.column_config.NumberColumn(format="%.2f"),
+                      "Assumes": st.column_config.TextColumn(width="large")})
+        typical = table.target.isin(["Mean", "Median"])
+        left, right = st.columns(2)
+        left.markdown("**Typical Error**", help="Intervals for the mean and the median distance.")
+        left.altair_chart(interval_chart(table[typical], f"Distance from Result ({units})"), width="stretch")
+        right.markdown("**One Mark**", help="Upper bounds that at least 90% of marks fall under.")
+        right.altair_chart(interval_chart(table[~typical], f"Distance from Result ({units})"), width="stretch")
+        st.caption("Bars run from low to high; one-sided bounds run from the estimate up to the bound. "
+                   "The tick is the estimate.")
+        other_stats(info)
+        about_link()
 
-    st.subheader("Other Stats", help="What to read beside the intervals.")
+
+def picked_rows(rows, parts, key):
+    """Which rows match the filter picks code_filters stored under key, without drawing the filters again."""
+    keep = pd.Series(True, index=rows.index)
+    for column, _ in parts:
+        picked = st.session_state.get(f"{key}_{column}")
+        if picked:
+            keep &= rows[column].fillna(BLANK).isin(picked)
+    return keep
+
+
+def judge_error_section(judge_id, name):
+    """Judge Profile's error intervals: how far off this judge's marks are, and how they rank."""
+    st.subheader("Error Intervals", help="Confidence intervals for how far this judge's marks are from the results, "
+                                         "worked out so that each final counts as one piece of evidence.")
+    st.caption("How far off this judge's marks were, and how sure we can be. Filter to compare like with like.")
+    scoring = st.radio("Scoring", ["RP", "RW"], format_func=SCORINGS.get, horizontal=True, key="jp_ci_scoring")
+    rounds = query(f"""
+        SELECT r.full_code, r.year, r.comp_type, d.code AS division, r.role, ro.name AS round,
+               {SIZE_GROUP} AS size_group,
+               r.full_code IN (SELECT full_code FROM judge_rp WHERE judge_id = $judge) AS judged
+        FROM round_rp r {NAMES} WHERE r.scoring = $scoring
+    """, scoring=scoring, judge=judge_id)
+    if not rounds.judged.any():
+        st.info(f"They haven't judged any {scoring} rounds.")
+        return
+    # The filters offer what this judge judged; the same picks choose every judge's rounds for the ranking
+    keep = code_filters(rounds[rounds.judged], FILTER_PARTS, "jp_ci")
+    codes = tuple(sorted(rounds[rounds.judged].full_code[keep].dropna()))
+    every = tuple(sorted(rounds.full_code[picked_rows(rounds, FILTER_PARTS, "jp_ci")].dropna()))
+    if not codes:
+        st.warning("None of their rounds match these filters.")
+        return
+    marks = query(f"""
+        SELECT m.full_code, m.distance FROM {t("judge_marks")} m JOIN dancer_rp d USING (full_code, entry_no)
+        WHERE m.full_code IN (SELECT UNNEST($codes)) AND m.judge_id = $judge AND d.placement IS NOT NULL
+              AND m.distance IS NOT NULL
+    """, codes=codes, judge=judge_id)
+    if len(marks) < 2:
+        st.warning("Not enough marks to work out intervals.")
+        return
+    table, info = error_intervals(tuple(marks.distance.astype(float)), tuple(marks.full_code))
+    units = distance_units(scoring)
+    interval_summary(table, info, units)
+    judge_comparison(judge_id, name, every, units)
+
+
+def other_stats(info):
+    st.markdown("**Other Stats**", help="What to read beside the intervals.")
     render_table(pd.DataFrame([
         ("Mean", num(info["mean"]), "Average distance. Pulled up by the few marks that are far off."),
         ("20% trimmed mean", num(info["trimmed_mean"]), "Average of the middle 60% of marks: robust to outliers."),
@@ -2377,13 +2460,12 @@ def interval_results():
         ("Design effect", f"{info['design_effect']:.2f}", "How many times the naive variance of the mean "
                                                            "understates the real one."),
     ], columns=["Stat", "Value", "Meaning"]))
-    explain(INTERVALS_EXPLAINED.format(upper=shown.target.iloc[-1], coverage=90))
 
 
 # The judge pages ask viewers to sign in, and show only the judges each one may see (judge_access).
 PAGES = {"Overview": overview, "Judge Profile": judge_profile, "Event Results": event_results, ROUND_PAGE: round_summary,
          "Judge Pairs": judge_pairs, "Dancer Stats": dancer_stats,
-         COMPARE_PAGE: compare_page, INTERVALS_PAGE: intervals_page}
+         COMPARE_PAGE: compare_page, ABOUT_PAGE: about_page}
 st.sidebar.title("WCS Judging Results")
 # Links can open a page directly: ?page=Round+Summary&code=... (any capitalization)
 names = list(PAGES)
