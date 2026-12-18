@@ -3,8 +3,8 @@
 -- Distances are percents of the round, from the judge_marks_pct view; only placed entries count.
 -- Swap judge_marks_pct for judge_marks to work in places/points.
 --
--- 1. Per judge: t, cluster-robust t, order-statistic median, Wilks bound (normal approximations of the
---    binomial ranks, good once a judge has 30+ marks), plus the descriptive stats.
+-- 1. Per judge: t, cluster-robust t, order-statistic median, Wilks bound (approximations of the t and
+--    binomial quantiles, checked against the exact ones), plus the descriptive stats.
 -- 2. Per judge: a round-level Poisson bootstrap of the mean (Chamandy et al. 2012; Hanley & MacGibbon 2006):
 --    each replicate gives every round a Poisson(1) weight instead of resampling, which needs no joins on
 --    resampled rows and runs in one pass.
@@ -35,28 +35,39 @@ per_judge AS (
 robust AS (   -- cluster-robust standard error: each round's total residual from the judge's mean
   SELECT r.judge_id, COUNT(*) AS rounds,
          SQRT(COUNT(*) / (COUNT(*) - 1) * SUM(POW(r.total - j.mean * r.n, 2))) / SUM(r.n) AS se_cluster
-  FROM per_round r JOIN per_judge j USING (judge_id) GROUP BY r.judge_id HAVING COUNT(*) > 1 )
+  FROM per_round r JOIN per_judge j USING (judge_id) GROUP BY r.judge_id HAVING COUNT(*) > 1 ),
+t AS (        -- two-sided t quantile on rounds - 1 df from the normal one (Cornish-Fisher, Abramowitz &
+              -- Stegun 26.7.5): within 0.01 of the exact value from 5 rounds up, a little narrow below that
+  SELECT rb.judge_id, z.level,
+         z.z2 + (POW(z.z2, 3) + z.z2) / (4 * v) + (5 * POW(z.z2, 5) + 16 * POW(z.z2, 3) + 3 * z.z2) / (96 * v * v)
+         + (3 * POW(z.z2, 7) + 19 * POW(z.z2, 5) + 17 * POW(z.z2, 3) - 15 * z.z2) / (384 * v * v * v) AS tq
+  FROM robust rb CROSS JOIN z, UNNEST([rb.rounds - 1]) AS v )
 SELECT jn.name AS judge, j.marks, rb.rounds, z.level,
        ROUND(j.mean, 2) AS mean, ROUND(j.q[OFFSET(50)], 2) AS median, ROUND(j.q[OFFSET(90)], 2) AS p90,
        ROUND(100 * j.exact, 1) AS pct_exact,
        -- t-interval (normal approximation: z instead of t, fine past ~30 marks). Baseline only.
        ROUND(j.mean - z.z2 * j.sd / SQRT(j.marks), 2) AS t_low,
        ROUND(j.mean + z.z2 * j.sd / SQRT(j.marks), 2) AS t_high,
-       -- cluster-robust: rounds, not marks, are the independent units (z instead of t with rounds - 1 df,
-       -- so read it with care under ~30 rounds)
-       ROUND(j.mean - z.z2 * rb.se_cluster, 2) AS cluster_low,
-       ROUND(j.mean + z.z2 * rb.se_cluster, 2) AS cluster_high,
+       -- cluster-robust: rounds, not marks, are the independent units, with t on rounds - 1 df as in
+       -- judge_intervals.py (BigQuery has no t quantile, so tq approximates it; see the t CTE)
+       ROUND(j.mean - t.tq * rb.se_cluster, 2) AS cluster_low,
+       ROUND(j.mean + t.tq * rb.se_cluster, 2) AS cluster_high,
        -- median from order statistics: ranks n/2 -/+ z*sqrt(n)/2 (normal approximation to Binomial(n, 0.5))
        j.sorted[SAFE_OFFSET(GREATEST(CAST(FLOOR(j.marks / 2 - z.z2 * SQRT(j.marks) / 2) AS INT64), 1) - 1)]
          AS median_low,
        j.sorted[SAFE_OFFSET(LEAST(CAST(CEIL(j.marks / 2 + z.z2 * SQRT(j.marks) / 2) AS INT64) + 1, j.marks) - 1)]
          AS median_high,
-       -- Wilks: k-th smallest mark, k = n*0.9 + z1*sqrt(n*0.9*0.1) + 1 (normal approximation); NULL if k > n
-       j.sorted[SAFE_OFFSET(CAST(CEIL(j.marks * 0.9 + z.z1 * SQRT(j.marks * 0.09)) AS INT64))] AS wilks_p90_upper
+       -- Wilks: k-th smallest mark, k - 1 = the level quantile of Binomial(n, 0.9). Cornish-Fisher with the
+       -- binomial's skew (0.1 - 0.9) / sd and a continuity correction: k - 1 = ceil(0.9n + sd*(z1 + (z1^2 - 1)
+       -- * -0.8 / (6 sd)) - 0.5). Matches the exact rank for 98%+ of n from 29 to 3000; otherwise one rank
+       -- higher (a slightly safer bound). NULL if k > n.
+       j.sorted[SAFE_OFFSET(CAST(CEIL(j.marks * 0.9 + z.z1 * SQRT(j.marks * 0.09) - 0.8 * (z.z1 * z.z1 - 1) / 6
+                                      - 0.5) AS INT64))] AS wilks_p90_upper
 FROM per_judge j
 JOIN robust rb USING (judge_id)
 JOIN `event-results-prod.wcs_results.judges` jn USING (judge_id)
 CROSS JOIN z
+JOIN t USING (judge_id, level)
 WHERE NOT STARTS_WITH(jn.name, 'JUDGE ')
 ORDER BY judge, level;
 
