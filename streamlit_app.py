@@ -2174,6 +2174,9 @@ of the time when it claimed 95%; the cluster-robust t and the cluster bootstrap 
 - **Chance level.** A judge placing couples at random would average about 33% of the field.
 - **Many judges, many intervals.** With 95% intervals for 100 judges, about 5 will miss their true value by
   chance alone. Don't rank judges by whose interval sits lowest.
+- **Round size changes the pattern.** In a 5-couple final each place off is a 20% jump and exact marks come
+  easier; in a 15-couple final each step is under 7%. The Entries filter (Small: 6 or fewer, Medium: 7-10,
+  Large: 11+) compares them apart, but every filter cuts the number of finals, so watch the Finals count.
 - **Don't mix RP and RW.** Their percents are of different things: the field for RP, the score range for RW.
 """
 
@@ -2227,11 +2230,15 @@ def interval_results():
         judge_id = int(judges.loc[judges.name == name, "judge_id"].iloc[0])
 
     rounds = query(f"""
-        SELECT r.full_code, r.year, r.comp_type, d.code AS division, r.role, ro.name AS round
+        SELECT r.full_code, r.year, r.comp_type, d.code AS division, r.role, ro.name AS round,
+               CASE WHEN r.size <= 6 THEN 'Small (6 or fewer)' WHEN r.size <= 10 THEN 'Medium (7-10)'
+                    ELSE 'Large (11+)' END AS size_group
         FROM round_rp r {NAMES} WHERE r.scoring = $scoring
     """, scoring=scoring)
+    # Round size: percents put sizes on one scale, but small finals still behave differently (a place off in
+    # a 5-couple final is 20%, and exact marks are easier), so they can be looked at apart
     keep = code_filters(rounds, [("year", "Year"), ("comp_type", "Type"), ("division", "Division"),
-                                 ("round", "Round")], "ci")
+                                 ("round", "Round"), ("size_group", "Entries")], "ci")
     codes = tuple(sorted(rounds.full_code[keep].dropna()))
     if not codes:
         st.warning("No rounds match these filters.")
