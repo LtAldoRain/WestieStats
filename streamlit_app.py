@@ -2066,10 +2066,141 @@ def interval_chart(table, x_title):
     return alt.layer(bars, ticks).properties(height=alt.Step(13))
 
 
+STATS_GUIDE_INTRO = """
+Every number on the Intervals tab starts from one thing: a judge's **distance** from the result. For each
+finalist, it is how far that judge's mark was from where the couple finished: |judge's place − final place| for
+RP, |judge's score − the couple's average score| for RW. With the sidebar switch on (the default), it is shown as
+a percent of the round, so finals of different sizes can be pooled: for RP, a percent of the number of entries
+(2 places off in a 10-couple final is 20%); for RW, a percent of the range between the highest and lowest score
+any judge gave in that round.
+
+Three facts about these distances shape every method below:
+
+- **They aren't normally distributed.** They can't go below 0, many are exactly 0 (about 27% of RP marks), and a
+  few are far off, so the shape is a spike at 0 with a long tail to the right (skewness about 1.3).
+- **They come in steps.** In a 5-couple final the only possible RP percents are 0, 20, 40, 60 and 80%.
+- **Marks in the same final aren't independent.** They share the same couples and the same result, and an easy
+  final is easy for every judge. So the page treats each **final**, not each mark, as one independent piece of
+  evidence. Across all RP finals, 337,000 marks carry about as much information as 37,000 independent ones.
+
+The example numbers below are from all RP finals in the dataset, in December 2026.
+"""
+
+# (name, what it represents, how it is calculated, how to read it)
+SUMMARY_GUIDE = [
+    ("Marks", "How many judge marks went in: one per judge per placed couple.",
+     "A count of the marks that match the filters. Couples without a final place are left out.",
+     "More marks narrows the intervals, but less than you'd think, because marks in one final move together."),
+    ("Finals", "How many rounds the marks come from.",
+     "A count of distinct FullCodes among the marks.",
+     "The intervals treat finals as the independent units, so this is the real sample size. Under 30, read the "
+     "intervals as rough. The median judge has only 8 RP finals; 331 of 1,379 judges have 30 or more."),
+    ("Effective Marks", "How many independent marks the data is worth.",
+     "Marks ÷ design effect (below).",
+     "All RP finals: 337,000 marks ÷ a design effect of about 9 ≈ 37,000 effective marks."),
+    ("Exact", "The share of marks that matched the result exactly.",
+     "Marks with distance 0 ÷ all marks.",
+     "About 27% for RP. Almost no RW marks are exact, because scores rarely equal an average to the decimal."),
+    ("Mean", "The average distance.",
+     "The sum of the distances ÷ the number of marks.",
+     "17% for RP: on average a mark was off by about a sixth of the field. The far-off marks pull it up, so it "
+     "sits above the median."),
+    ("Median", "The middle distance: half the marks were closer, half further.",
+     "Sort the distances; take the one in the middle.",
+     "Not pulled by the far-off marks. Because distances come in steps, it often lands exactly on a step."),
+    ("20% trimmed mean", "An average that ignores the extremes.",
+     "Drop the lowest 20% and the highest 20% of the distances, and average the middle 60%.",
+     "Between the median and the mean. If it is far below the mean, a few very bad marks are driving the mean."),
+    ("IQR", "How spread out the middle half of the marks is.",
+     "Q3 (75th percentile) − Q1 (25th percentile).",
+     "Bigger means less consistent marks. Unlike the SD, a few extreme marks barely move it."),
+    ("SD", "Standard deviation: the typical gap between a mark and the mean.",
+     "The square root of the average squared gap from the mean (dividing by marks − 1).",
+     "Inflated by the long tail. Read it beside the IQR and MAD rather than alone."),
+    ("MAD (scaled)", "A spread that resists outliers, on the same scale as an SD.",
+     "The median of |distance − median distance|, × 1.4826 (so it equals the SD for normal data).",
+     "If the SD is much bigger than the MAD, the tail is doing the work."),
+    ("90th / 95th percentile", "How far off the bad marks are.",
+     "Sort the distances; take the one 90% (or 95%) of the way up.",
+     "42% for RP: 1 in 10 marks was more than 42% of the field away from the result."),
+    ("Skewness", "How lopsided the distances are.",
+     "The average cubed gap from the mean ÷ SD³.",
+     "0 is symmetric; above 1 is strongly skewed. RP is about 1.3, which is why the mean ± a margin can mislead."),
+    ("Intraclass correlation (ICC)", "How much marks in the same final move together.",
+     "One-way analysis of variance: the variance between finals' averages ÷ (between + within), adjusted for "
+     "finals of different sizes.",
+     "0 means finals don't matter; 1 means every mark in a final is the same. RP is about 0.14."),
+    ("Design effect", "How much clustering in finals inflates the uncertainty.",
+     "1 + (average marks per final − 1) × ICC (Kish's formula).",
+     "About 9 for RP: an interval that treated every mark as independent would be about 3 (√9) times too narrow."),
+]
+
+INTERVALS_GUIDE = """
+#### Two kinds of interval
+
+- **Typical error (Mean, Median rows).** A range that, at the stated confidence, holds the true average (or
+  median) distance: the value you would get with unlimited finals judged the same way. It gets narrower as
+  finals are added. Use it to ask "is this judge more accurate than that one?"
+- **One mark (90th percentile rows).** An upper bound that, at the stated confidence, at least 90% of all marks
+  fall under. It does not shrink to 0 with more data; it settles at the true 90th percentile. Use it to ask
+  "how far off should I expect a single mark to be?"
+
+**Confidence level (90, 95, 99%).** If the same method were used on many datasets like this one, that share of
+its intervals would contain the true value. Higher confidence gives a wider interval. It is not the chance that
+this particular judge's true value is inside.
+
+#### The methods
+
+| Method | For | How it is calculated | Assumes |
+| --- | --- | --- | --- |
+| t-interval | Mean | mean ± t × SD ÷ √marks | Every mark is independent. Shown only as a baseline: it is far too narrow here. |
+| Cluster-robust t | Mean | mean ± t × SE, where the SE comes from each final's total gap from the mean, and t uses finals − 1 degrees of freedom | Finals are independent; marks within a final may be related. Best choice under 30 finals. |
+| Bootstrap, percentile | Mean, median | Draw the finals at random, with replacement, 2,000 times; work out the mean (or median) of each draw; the interval is the middle 90/95/99% of those 2,000 values | Finals are independent. Runs too narrow with few finals. |
+| Bootstrap, BCa | Mean | The percentile bootstrap, shifted for bias and skew (bias-corrected and accelerated) | Finals are independent. Best choice from 30 finals up. |
+| Order statistics | Median | The number of marks below the true median follows a Binomial(marks, ½) distribution, so the interval runs between the sorted marks at the ranks that cover the level | Every mark is independent; no assumption about shape. Fine for one judge, too narrow for pooled data. |
+| Wilks tolerance bound | 90th percentile | The k-th smallest mark, for the smallest k where a Binomial(marks, 0.9) count is at most k − 1 with the stated confidence | Every mark is independent; no assumption about shape. Needs 29 marks at 95%, 44 at 99%; otherwise n/a. |
+| Bootstrap upper bound | 90th percentile | The 90/95/99th percentile of the 2,000 bootstrap 90th percentiles | Finals are independent. |
+
+**Which to read.** Fewer than 30 finals: the cluster-robust t for the mean. 30 or more: the BCa bootstrap. For a
+single mark, the Wilks bound. When the cluster methods and the t-interval disagree, trust the cluster methods.
+
+**How we know.** In a simulation of finals with a known truth, the plain t-interval held the true mean only 61%
+of the time when it claimed 95%; the cluster-robust t and the cluster bootstrap held it 93-95% of the time.
+
+#### Things to keep in mind
+
+- **A judge's own mark helps make the result.** Each mark is one of the votes behind the final placement, so
+  distances lean small, more so in small panels.
+- **Chance level.** A judge placing couples at random would average about 33% of the field.
+- **Many judges, many intervals.** With 95% intervals for 100 judges, about 5 will miss their true value by
+  chance alone. Don't rank judges by whose interval sits lowest.
+- **Don't mix RP and RW.** Their percents are of different things: the field for RP, the score range for RW.
+"""
+
+
+def stats_guide():
+    """What every stat on the Intervals tab represents, and how it is calculated."""
+    st.markdown(STATS_GUIDE_INTRO)
+    st.markdown("#### The summary stats")
+    # A markdown table, so the long cells wrap instead of scrolling
+    rows = ["| Stat | What it represents | How it's calculated | How to read it |", "| --- | --- | --- | --- |"]
+    rows += ["| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |" for row in SUMMARY_GUIDE]
+    st.markdown("\n".join(rows))
+    st.markdown(INTERVALS_GUIDE)
+
+
 def intervals_page():
     st.header(INTERVALS_PAGE)
     st.caption("Confidence intervals for how far judges' marks are from the result, worked out several ways "
                "because the distances aren't normally distributed.")
+    results, guide = st.tabs(["Intervals", "What the Stats Mean"])
+    with guide:
+        stats_guide()
+    with results:
+        interval_results()
+
+
+def interval_results():
     access, problem = viewer_access()
     signed_in_sidebar()
     left, right = st.columns(2)
