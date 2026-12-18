@@ -48,3 +48,14 @@ streamlit run streamlit_app.py
 ```
 
 or, with uv: `uv sync` then `uv run streamlit run streamlit_app.py`.
+
+## Error Intervals page
+
+Confidence intervals (90, 95 and 99%) for how far judges' marks are from the result, by several methods,
+because the distances aren't normally distributed and marks in the same final aren't independent. The math is in
+`judge_intervals.py`; `tests/` checks it (`python -m pytest tests`).
+
+- `analysis/coverage_simulation.py` simulates finals with a known truth and reports how often each method's
+  interval covers it (`coverage_results.csv` holds a 500-run result). Rerun it after changing a method.
+- `sql/judge_error_intervals.sql` computes per-judge intervals in the BigQuery console, including a round-level
+  Poisson bootstrap.
